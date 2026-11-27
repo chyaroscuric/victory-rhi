@@ -320,6 +320,14 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    // `VICTORY_VISUALSETTINGS=<file>`: the title's visual-settings reader answers from our file first.
+    crate::visual::install(image.base(), image.info().size_of_image as usize);
+    // `VICTORY_RENDER_SCALE=<factor>`: the Series S scene at another fraction of its output.
+    crate::render_scale::install(
+        image.base(),
+        image.info().size_of_image as usize,
+        victory_hle::console::current() == victory_hle::console::Console::SeriesS,
+    );
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

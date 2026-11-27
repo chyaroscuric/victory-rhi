@@ -146,15 +146,16 @@ impl ImportResolver for Interpose<'_> {
         if !dll.eq_ignore_ascii_case(LOADER_DLL) {
             return found;
         }
-        // Without DLSS or frame generation only the dispatch is ours, for the
-        // stretch ([`ffxDispatch`]); the title's FidelityFX runs the rest.
+        // Without DLSS or frame generation only the dispatch (for the stretch,
+        // [`ffxDispatch`]) and the query (its jitter, [`ffxQuery`]) are ours;
+        // the title's FidelityFX runs the rest.
         let stretch_only = !streamline::serving();
         if stretch_only && !victory_gpu::ffx::replaced() {
             return found;
         }
         match (&found, symbol) {
             (&Resolution::Found { address, .. }, ImportSymbol::Name { name, .. })
-                if !stretch_only || name == "ffxDispatch" =>
+                if !stretch_only || name == "ffxDispatch" || name == "ffxQuery" =>
             {
                 match interpose(name, address) {
                     Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
@@ -290,11 +291,39 @@ extern "C" fn ffxConfigure(context: *mut *mut c_void, desc: *mut Header) -> u32 
     unsafe { std::mem::transmute::<*const (), Call>(configure)(context, desc) }
 }
 
+/// `FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT`: a header, the
+/// render and display widths, and where the count goes.
+const JITTER_PHASE_COUNT: u64 = 0x0001_0004;
+
+#[repr(C)]
+struct JitterPhaseCount {
+    header: Header,
+    render_width: u32,
+    display_width: u32,
+    count: *mut i32,
+}
+
 extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     let Some(query) = original(3) else { return PARAMETER };
     if !desc.is_null() {
         // SAFETY: the title passes a description.
         let kind = unsafe { (*desc).kind };
+        // With our stretch in place of the upscale nothing takes the jitter
+        // out again, so the title is told of one phase: its jitter stands
+        // still (no shimmer). The title also divides by this count every
+        // frame, and FSR 4's own answer is 0 for a scene at half the output
+        // (`VICTORY_RENDER_SCALE=0.5`): the title then stopped on a division
+        // by zero.
+        if kind == JITTER_PHASE_COUNT && !streamline::serving() && victory_gpu::ffx::replaced() {
+            // SAFETY: a jitter phase count description, by its kind.
+            let out = unsafe { (*desc.cast::<JitterPhaseCount>()).count };
+            if !out.is_null() {
+                once!(info, "FidelityFX: jitter phase count answered 1 (the upscale is our stretch)");
+                // SAFETY: the title's output slot for the count.
+                unsafe { out.write(1) };
+                return OK;
+            }
+        }
         static SEEN: Mutex<Vec<u64>> = Mutex::new(Vec::new());
         let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
         if !seen.contains(&kind) && seen.len() < 32 {
@@ -522,8 +551,10 @@ mod tests {
         let name = |n: &str| ImportSymbol::Name { hint: 0, name: n.into() };
         let interposed = Interpose { inner: &Fixed };
         assert_eq!(interposed.resolve("other.dll", &name("ffxDispatch")), Resolution::Missing);
+        // Without Streamline the stretch takes the dispatch and the query
+        // (unless VICTORY_FSR=native); the rest stays the title's.
         assert_eq!(
-            interposed.resolve("AMD_FIDELITYFX_LOADER_XBOX.DLL", &name("ffxQuery")),
+            interposed.resolve("AMD_FIDELITYFX_LOADER_XBOX.DLL", &name("ffxConfigure")),
             Resolution::Found { address: 0x1234, provenance: Provenance::Title }
         );
         assert_eq!(interpose("ffxGetVersion", 1), None);

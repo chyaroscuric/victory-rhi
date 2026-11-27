@@ -10,6 +10,8 @@ mod replay;
 mod run;
 mod shader;
 mod translate;
+mod render_scale;
+mod visual;
 #[cfg(windows)]
 mod warm;
 
