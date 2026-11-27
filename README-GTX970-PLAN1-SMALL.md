@@ -85,13 +85,19 @@ world frame on:
 
 - The default reserve follows the card's budget: a third of it, at most 3,072 MB (about 1,100 MB on this card;
   3,072 still on 12 GB cards). `VICTORY_CARD_ROOM_FOR_TARGETS_MB` keeps overriding it.
-- The reserve is given up once the targets have not grown for the settle time, whatever their size (the "half of
-  the reserve" condition only fits the card it was measured on). It comes back as before when the targets grow by
-  64 MiB.
+- The reserve is given up as before (the targets hold half of it and have not grown for the settle time); with a
+  reserve sized by the budget the half is reached on small cards too. It comes back when the targets grow by 64 MiB.
 
 **Expected.** The reserve drops from 1,875 MB to nothing after the world's first 20 s. The card is still over its
 line (3,580 of 3,002 MB), so textures still wait until fix 2 and fix 3 make room: fix 1 alone mostly helps scene
 starts, where the reserve is what stops the queue.
+
+**Done (commit after `c4dc198`).** The default is a third of the budget, at most 3,072 MB; the "half of the
+reserve" rule is kept, which with the smaller reserve gives it up on this card (targets 1,197 MB, half of 1,112 is
+556). Measured in the opening (same switches): the reserve went from 1,873 MB to 0 MB, but the card itself stays
+over the queue's line (3,543 MB in use against 2,993), so textures still wait (4,614 with no host copy) and the frame
+time did not move beyond the runs' noise (median 310 ms here, 243 ms in the run before; different scenes). Fix 1 is
+right but frees nothing by itself: the card's real use has to come down (fixes 2 to 4, plan 2).
 
 **Check.** The "texture queue's room" line; "passes that made none for lack of room"; the count of title textures
 with no host copy; how long models take to appear after a cut (captures every 8th frame in the world).

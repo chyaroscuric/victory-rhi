@@ -1824,7 +1824,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept(budget)
                 < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
@@ -1833,8 +1833,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
-/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
-/// before) less what such copies hold now.
+/// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (unset: a third of the
+/// card's `budget`, at most 3,072; 0: none, as before) less what such
+/// copies hold now.
+///
+/// The 3,072 MB were measured at 1440p on a 12 GB card, where the targets
+/// level off at 2.1-2.9 GB. On a GTX 970 (budget 3,336 MB) at the Series S
+/// profile's 960x540 they level off at about 1,200 MB: never the half of
+/// 3,072 that gives the reserve up, so 1,875 MB stayed kept for the whole
+/// session, the queue answered "no room" from the first world frame, and
+/// 4,362 title textures never got a copy (models came late or without
+/// their detail). A third of the budget (3,072 from about 9 GB on) gives
+/// such a card 1,112 MB, given up once its targets hold 556.
 ///
 /// Measured (runs 193, 197, 198): 652 MB of them before the world, 2,255
 /// to 2,352 MB right after its first frame, 2,800 to 3,100 MB two minutes
@@ -1859,15 +1869,16 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// for targets against a line of 9,527 MB). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
+    static ASKED: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
+            .map(|mb| mb.min(8192) << 20)
     });
+    let most = asked.unwrap_or_else(|| targets_room_default(budget));
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -1886,6 +1897,14 @@ pub(crate) fn targets_room_kept() -> u64 {
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
     targets_kept(most, targets, now.saturating_sub(since), settle)
+}
+
+/// [`targets_room_kept`]'s reserve when no number is asked: a third of the
+/// card's budget, at most 3,072 MiB (3,072 when the budget is not known).
+#[cfg(any(windows, test))]
+fn targets_room_default(budget: u64) -> u64 {
+    const MOST: u64 = 3072 << 20;
+    if budget == 0 { MOST } else { (budget / 3).min(MOST) }
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -1933,7 +1952,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             used,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
-            targets_room_kept(),
+            targets_room_kept(budget),
             room_line(budget),
         ]
         .map(|bytes| bytes >> 20),
@@ -2270,7 +2289,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + targets_room_kept(budget);
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -4860,6 +4879,15 @@ float4 lit() : SV_Target { return 1.0; }
         let (last, since) = targets_seen(2400 * MIB, 1_000, 1000 * MIB, 9_000);
         assert_eq!((last, since), (1000 * MIB, 1_000));
         assert_eq!(targets_seen(last, since, 2400 * MIB, 30_000), (2400 * MIB, 30_000));
+
+        // Without a number asked the reserve follows the card: a third of a
+        // GTX 970's budget, given up once its 960x540 targets have settled.
+        assert_eq!(targets_room_default(3336 * MIB), 1112 * MIB);
+        assert_eq!(targets_room_default(11229 * MIB), 3072 * MIB);
+        assert_eq!(targets_room_default(0), 3072 * MIB);
+        let small = targets_room_default(3336 * MIB);
+        assert_eq!(targets_kept(small, 1197 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept(small, 400 * MIB, 5_000, 20_000), 712 * MIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that
