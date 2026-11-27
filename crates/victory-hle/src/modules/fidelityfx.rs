@@ -8,7 +8,10 @@
 //! command list instead, from the same textures into the same output. With
 //! frame generation alone the title's own upscaling runs and its depth and
 //! motion vectors are noted for the present. Without either switch, or
-//! without Streamline, the imports are bound as before.
+//! without Streamline, the imports are bound as before, except `ffxDispatch`:
+//! with DLSS not taking the upscale, the title's FSR 4 (an INT8 network, most
+//! of the frame on a card without DP4A) is answered with a linear stretch
+//! (`victory_gpu::ffx`; `VICTORY_FSR=native` keeps the title's own).
 //!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
@@ -140,14 +143,24 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) {
+            return found;
+        }
+        // Without DLSS or frame generation only the dispatch is ours, for the
+        // stretch ([`ffxDispatch`]); the title's FidelityFX runs the rest.
+        let stretch_only = !streamline::serving();
+        if stretch_only && !victory_gpu::ffx::replaced() {
             return found;
         }
         match (&found, symbol) {
-            (&Resolution::Found { address, .. }, ImportSymbol::Name { name, .. }) => match interpose(name, address) {
-                Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
-                None => found,
-            },
+            (&Resolution::Found { address, .. }, ImportSymbol::Name { name, .. })
+                if !stretch_only || name == "ffxDispatch" =>
+            {
+                match interpose(name, address) {
+                    Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
+                    None => found,
+                }
+            }
             _ => found,
         }
     }
@@ -303,6 +316,19 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
     // SAFETY: the title passes a description and its context.
     let (kind, handle) = unsafe { ((*desc).kind, *context as usize) };
     if kind != DISPATCH_UPSCALE {
+        return own();
+    }
+    if !streamline::serving() {
+        // DLSS and frame generation are off: only the stretch is ours here.
+        // SAFETY: an upscaling, by its type.
+        let d = unsafe { desc.cast::<DispatchUpscale>().read() };
+        let object = |r: &Resource| r.resource.cast::<Object>().cast_const();
+        let (render, size) = ((d.render_size[0], d.render_size[1]), (d.upscale_size[0], d.upscale_size[1]));
+        let (colour, output) = (object(&d.resources[streamline::COLOUR]), object(&d.resources[streamline::OUTPUT]));
+        if victory_gpu::ffx::stretch_on(d.list.cast::<Object>().cast_const(), colour, output, render, size) {
+            return OK;
+        }
+        once!(warn, "FidelityFX: an upscale dispatch the stretch cannot take: the title's own upscaler runs it");
         return own();
     }
     let Some(created) = contexts(|c| c.get(&handle).copied()) else {
@@ -495,11 +521,11 @@ mod tests {
     fn without_streamline_the_titles_own_binds() {
         let name = |n: &str| ImportSymbol::Name { hint: 0, name: n.into() };
         let interposed = Interpose { inner: &Fixed };
+        assert_eq!(interposed.resolve("other.dll", &name("ffxDispatch")), Resolution::Missing);
         assert_eq!(
-            interposed.resolve("AMD_FIDELITYFX_LOADER_XBOX.DLL", &name("ffxDispatch")),
+            interposed.resolve("AMD_FIDELITYFX_LOADER_XBOX.DLL", &name("ffxQuery")),
             Resolution::Found { address: 0x1234, provenance: Provenance::Title }
         );
-        assert_eq!(interposed.resolve("other.dll", &name("ffxDispatch")), Resolution::Missing);
         assert_eq!(interpose("ffxGetVersion", 1), None);
         assert!(interpose("ffxQuery", 0x5678).is_some());
         assert_eq!(original(3), Some(0x5678 as *const ()));

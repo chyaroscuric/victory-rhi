@@ -36,6 +36,8 @@ mod draw;
 pub mod dxgi;
 #[cfg(windows)]
 mod external;
+#[cfg(windows)]
+pub mod ffx;
 pub mod fence;
 pub mod frame;
 #[cfg(all(windows, feature = "diagnostics"))]
