@@ -49,6 +49,33 @@ nothing to refresh, writes of the title's CPU are seen by the card as they are (
   pipeline replay was: `OpenExistingHeapFromAddress`, a placed buffer, a shader read); title memory freed while the
   card still reads it (the fence that guards windows today guards the heaps).
 
+### Result of the test program (2026-11-28): not usable for the windows
+
+A standalone test on this machine (GTX 970, driver as installed, Agility SDK 1.606, Windows 10 22H2):
+
+| Case | Result |
+|---|---|
+| `VirtualAlloc`-ed region (64 KiB to 256 MiB), heap at its base, placed buffer, shader read, CPU write then read again with no copy | works |
+| Placed buffer needs `D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER` (else `E_INVALIDARG`); UAV flag accepted too; offsets of views as usual | works |
+| A committed range inside a larger reservation; an address inside a committed region; a partly committed region | `E_INVALIDARG` |
+| A view of a `SEC_RESERVE` section, committed in part, heap over the committed part | `E_INVALIDARG` |
+| The base of a whole view (`SEC_COMMIT`, or `SEC_RESERVE` committed whole) | works |
+| Decommit or `PAGE_NOACCESS` while the heap lives | refused (pages pinned) |
+
+Heap properties: `CUSTOM`, write-back, pool L0, flags `SHARED | SHARED_CROSS_ADAPTER | CREATE_NOT_ZEROED`, the size
+of the whole region. Streaming reads from a shader, 256 MiB: video memory about 102 GB/s, an upload heap 12.4 GB/s,
+the existing-memory heap **3.1 GB/s**.
+
+Two things end change 1 as planned:
+
+- The title's memory is a reserved section committed on demand and viewed more than once (`xmem.rs`); a heap can
+  only cover a whole committed region from its base, so a window cannot be wrapped where it lies.
+- The card reads such a heap four times slower than the upload-type memory the window copies are in now. The RAM
+  would be saved at the cost of card time, which is the limit already.
+
+What could still use it: memory the layer itself allocates whole (its own buffers, not title memory), where pinning
+and the slower reads do not matter. Not a priority.
+
 ## Change 2: the write-combined pools and the process heap
 
 - **Write-combined buffers shared with the card:** 4.7 GB committed, about 1 GB resident. Commit charge counts
@@ -96,8 +123,7 @@ stay at their small levels.
 
 ## Order
 
-1. Change 1 behind `VICTORY_WINDOWS_IN_PLACE=1`: a small test program first (heap over existing memory on this
-   card), then the windows, then a benchmark from the save (RAM, page faults, stalls, frame time).
+1. ~~Change 1~~: the test program showed it cannot wrap the title's memory and reads 4x slower (above).
 2. Change 2: the census, then the pools.
 3. A new card-time measurement; change 3 if the drains matter then.
 4. Change 4.
