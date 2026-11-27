@@ -398,6 +398,20 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// A mesh pipeline on a host without mesh shaders: this pipeline draws
+    /// what the compute half wrote (see [`EmuMesh`]).
+    pub(crate) emu: Option<Box<EmuMesh>>,
+}
+
+/// The compute half of an emulated mesh pipeline
+/// (`victory_shader::emit::MeshEmu`): the mesh program as a compute program
+/// with the same root signature and stage bindings, which writes each
+/// group's outputs to the root UAV `SLOT_MESH_OUT` as `layout` says; the
+/// graphics pipeline it belongs to draws `groups * max_primitives * 3`
+/// vertices of them.
+pub(crate) struct EmuMesh {
+    pub(crate) cs: HostPipeline,
+    pub(crate) layout: victory_shader::emit::MeshLayout,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -434,10 +448,18 @@ impl HostPipeline {
             );
         }
         let mesh = find("mesh");
+        // A host without mesh shaders runs a mesh program translated as a
+        // compute program (`EmuMesh`): its bindings are seen by both halves
+        // (compute shaders see every root parameter).
+        let emulated = mesh.is_some() && !host()?.mesh_shaders();
         let stages = if let Some(cs) = compute {
             vec![(cs, D3D12_SHADER_VISIBILITY_ALL)]
         } else {
             let first = match (mesh, find("vertex")) {
+                // (Vertex: the emulation's vertex shader reads the scratch
+                // UAV; compute ignores visibility. All would overlap the
+                // pixel stage's registers.)
+                (Some(ms), _) if emulated => (ms, D3D12_SHADER_VISIBILITY_VERTEX),
                 (Some(ms), _) => (ms, D3D12_SHADER_VISIBILITY_MESH),
                 (None, Some(vs)) => (vs, D3D12_SHADER_VISIBILITY_VERTEX),
                 (None, None) => return refuse("no vertex or mesh shader", shaders),
@@ -446,7 +468,7 @@ impl HostPipeline {
             stages.extend(find("pixel").map(|ps| (ps, D3D12_SHADER_VISIBILITY_PIXEL)));
             stages
         };
-        if mesh.is_some() && !host()?.mesh_shaders() {
+        if emulated && mesh.and_then(|ms| ms.translated()).is_some_and(|t| t.host.mesh_emu.is_none()) {
             return refuse("the host GPU has no mesh shaders (or no shader model 6.6)", shaders);
         }
         for (s, _) in &stages {
@@ -474,6 +496,7 @@ impl HostPipeline {
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
+        let mut first_end = None;
         for &(shader, visibility) in &stages {
             let t = &shader.translated()?.host;
             let mut stage = Stage {
@@ -521,7 +544,7 @@ impl HostPipeline {
                     // table of strides, the directory of title memory by
                     // address and its fault notes.
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        slot == victory_shader::emit::SLOT_FAULTS || slot == victory_shader::emit::SLOT_MESH_OUT
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES
@@ -592,6 +615,9 @@ impl HostPipeline {
                 });
             }
             bound.push(stage);
+            // Where the first stage's parameters and samplers end (an
+            // emulated mesh program's compute half has those alone).
+            first_end.get_or_insert((params.len(), samplers.len()));
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
@@ -648,6 +674,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                emu: None,
             });
         }
         let Some(g) = g else {
@@ -669,6 +696,38 @@ impl HostPipeline {
             false
         };
         let state = g.describe();
+        if emulated {
+            let emu = mesh.and_then(|ms| ms.translated())?.host.mesh_emu.clone()?;
+            // The compute half's root signature: the mesh stage's parameters
+            // (first, so at the same indices) visible to all, which a
+            // compute pipeline needs (one with them visible to the vertex
+            // stage was refused).
+            let (n, k) = first_end?;
+            let all = |v: &mut D3D12_SHADER_VISIBILITY| *v = D3D12_SHADER_VISIBILITY_ALL;
+            let mut cparams = params[..n].to_vec();
+            cparams.iter_mut().for_each(|p| all(&mut p.ShaderVisibility));
+            let mut csamplers = samplers[..k].to_vec();
+            csamplers.iter_mut().for_each(|s| all(&mut s.ShaderVisibility));
+            let (croot, croot_blob) = match root_signature(&host.device, &cparams, &csamplers, true) {
+                Ok(root) => root,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "host root signature refused (mesh emulation, compute)");
+                    return None;
+                }
+            };
+            return emulated_mesh(
+                shaders,
+                (&root, &root_blob),
+                (&croot, &croot_blob),
+                bound,
+                emu,
+                code(0),
+                code(1),
+                g,
+                depth_bounds,
+                &state,
+            );
+        }
         if mesh.is_some() {
             // "triangles": the stream names its topology since it did not
             // load from the library without one (see `mesh_pipeline`); a
@@ -701,6 +760,7 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                emu: None,
             });
         }
 
@@ -717,12 +777,32 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        // A pixel shader that reads barycentrics on a host without them
+        // (`victory_shader::emit::barycentric_gs`): a geometry stage of ours
+        // passes each triangle on with its corners' barycentrics. Not for
+        // the rectangle stage's pipelines, nor for lines and points: those
+        // are refused by the host as before.
+        let mut bary_gs = None;
+        if rect_gs.is_none()
+            && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
+            && let Some(ps) = stages.get(1).and_then(|(s, _)| s.translated())
+            && victory_shader::emit::reads_passed_barycentrics(&ps.host.dxil)
+        {
+            let vs = &stages[0].0.translated()?.host.dxil;
+            match victory_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+                Ok(gs) => {
+                    tracing::info!(?shaders, "a geometry stage passes the barycentrics its pixel shader reads");
+                    bary_gs = Some(gs);
+                }
+                Err(e) => tracing::warn!(error = %e, ?shaders, "no geometry stage for barycentrics"),
+            }
+        }
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: rect_gs.as_ref().or(bary_gs.as_ref()).map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -777,7 +857,7 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(rect_gs.as_ref().or(bary_gs.as_ref())));
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -790,6 +870,8 @@ impl HostPipeline {
             Ok(pso) => pso,
             Err(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline refused");
+                #[cfg(feature = "diagnostics")]
+                dump_refused("graphics", &shaders, &desc, &root_blob, depth_bounds.then(|| g.depth1()), &e);
                 host.log_messages();
                 return None;
             }
@@ -816,6 +898,7 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            emu: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
@@ -1010,6 +1093,235 @@ fn mesh_pipeline(
     } else {
         build(Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, g.depth))
     }
+}
+
+/// An emulated mesh pipeline ([`EmuMesh`]): the mesh program's compute
+/// form and a graphics pipeline of the emulation's vertex shader and the
+/// title's pixel shader on the root signature made for the mesh pipeline
+/// (`root`: its mesh stage's parameters visible to the vertex stage), the
+/// compute half on `croot` (the mesh stage's parameters alone, at the same
+/// indices, visible to all).
+#[allow(clippy::too_many_arguments)]
+fn emulated_mesh(
+    shaders: &[Arc<Shader>],
+    (root, root_blob): (&ID3D12RootSignature, &[u8]),
+    (croot, croot_blob): (&ID3D12RootSignature, &[u8]),
+    bound: Vec<Stage>,
+    emu: victory_shader::emit::MeshEmu,
+    cs: D3D12_SHADER_BYTECODE,
+    ps: D3D12_SHADER_BYTECODE,
+    g: &GraphicsState,
+    depth_bounds: bool,
+    state: &str,
+) -> Option<HostPipeline> {
+    let host = host()?;
+    let cdesc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(croot) },
+        CS: cs,
+        ..Default::default()
+    };
+    let cname = super::library::name("mesh emulation compute", croot_blob, &[&code_bytes(&cs)], "");
+    let made = super::library::pipeline(
+        &cname,
+        // SAFETY: the description points at live data.
+        |library, name| unsafe { library.LoadComputePipeline(name, &cdesc) },
+        // SAFETY: as above.
+        || unsafe { host.device.CreateComputePipelineState(&cdesc) },
+    );
+    let cpso = match made {
+        Ok(pso) => pso,
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "host pipeline refused (mesh emulation, compute)");
+            host.log_messages();
+            return None;
+        }
+    };
+    // The vertex outputs interpolate as the pixel shader's inputs do.
+    let emu_vs = if ps.pShaderBytecode.is_null() {
+        emu.vs.clone()
+    } else {
+        victory_shader::emit::vertex_shader_for(&emu, &code_bytes(&ps)).unwrap_or_else(|e| {
+            tracing::warn!(error = %e, ?shaders, "mesh emulation: the pixel shader's interpolation not applied");
+            emu.vs.clone()
+        })
+    };
+    let vs = D3D12_SHADER_BYTECODE {
+        pShaderBytecode: emu_vs.as_ptr().cast(),
+        BytecodeLength: emu_vs.len(),
+    };
+    let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+        // SAFETY: a borrowed pointer the description never releases.
+        pRootSignature: unsafe { std::mem::transmute_copy(root) },
+        VS: vs,
+        PS: ps,
+        BlendState: g.blend,
+        SampleMask: g.sample_mask,
+        RasterizerState: g.rasterizer,
+        DepthStencilState: g.depth,
+        PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+        NumRenderTargets: g.targets.NumRenderTargets,
+        RTVFormats: g.targets.RTFormats,
+        DSVFormat: g.depth_format,
+        SampleDesc: g.samples,
+        ..Default::default()
+    };
+    let gname = super::library::name("mesh emulation graphics", root_blob, &[&emu_vs, &code_bytes(&ps)], state);
+    let made = if depth_bounds {
+        graphics_depth_bounds_pipeline(&host.device, root, &desc, g.depth1(), &gname)
+    } else {
+        super::library::pipeline(
+            &gname,
+            // SAFETY: the description points at live data.
+            |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
+            // SAFETY: as above.
+            || unsafe { host.device.CreateGraphicsPipelineState(&desc) },
+        )
+    };
+    let gpso = match made {
+        Ok(pso) => pso,
+        Err(e) => {
+            tracing::warn!(error = %e, ?shaders, "host pipeline refused (mesh emulation, graphics)");
+            #[cfg(feature = "diagnostics")]
+            dump_refused("meshemu", &shaders, &desc, root_blob, depth_bounds.then(|| g.depth1()), &e);
+            host.log_messages();
+            return None;
+        }
+    };
+    let first = bound.first()?;
+    let cs_stage = Stage {
+        shader: first.shader.clone(),
+        user_data: first.user_data,
+        root_cbvs: first.root_cbvs.clone(),
+        root_srvs: first.root_srvs.clone(),
+        root_uavs: first.root_uavs.clone(),
+    };
+    tracing::info!(?shaders, "host mesh pipeline (emulated: compute and vertex shader)");
+    crate::host::name(&gpso, || format!("{shaders:?}"));
+    crate::host::name(&cpso, || format!("{shaders:?} (mesh emulation)"));
+    Some(HostPipeline {
+        compute: false,
+        mesh: true,
+        pso: gpso,
+        root: root.clone(),
+        stages: bound,
+        name: format!("{shaders:?}"),
+        slots: 0,
+        inputs: Vec::new(),
+        rects: false,
+        state: String::new(),
+        emu: Some(Box::new(EmuMesh {
+            cs: HostPipeline {
+                compute: true,
+                mesh: false,
+                pso: cpso,
+                root: croot.clone(),
+                stages: vec![cs_stage],
+                name: format!("{shaders:?} (mesh emulation)"),
+                slots: 0,
+                inputs: Vec::new(),
+                rects: false,
+                state: String::new(),
+                emu: None,
+            },
+            layout: emu.layout,
+        })),
+    })
+}
+
+/// With `VICTORY_DUMP_REFUSED=<folder>`: for the first 20 pipelines of each
+/// `kind` the host refused, a folder `<n>_<kind>_<shaders>` with every
+/// shader stage (`vs.dxil`, `gs.dxil`, ...), the root signature (`root.bin`),
+/// every field of the description (`desc.txt`; `depth1` when the pipeline
+/// is created as a stream for the depth bounds test) and `error.txt`: to
+/// replay the pipeline in a standalone program. Only in builds with diagnostics.
+#[cfg(feature = "diagnostics")]
+fn dump_refused(
+    kind: &str,
+    shaders: &dyn std::fmt::Debug,
+    d: &D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+    root_blob: &[u8],
+    depth1: Option<D3D12_DEPTH_STENCIL_DESC1>,
+    e: &windows::core::Error,
+) {
+    use std::fmt::Write;
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let Some(folder) = std::env::var_os("VICTORY_DUMP_REFUSED") else {
+        return;
+    };
+    static COUNT: AtomicU32 = AtomicU32::new(0);
+    static COUNT_MESH: AtomicU32 = AtomicU32::new(0);
+    let counter = if kind == "graphics" { &COUNT } else { &COUNT_MESH };
+    let n = counter.fetch_add(1, Relaxed);
+    if n >= 20 {
+        return;
+    }
+    let hashes: String = format!("{shaders:?}")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .take(80)
+        .collect();
+    let dir = std::path::Path::new(&folder).join(format!("{n}_{kind}_{hashes}"));
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    for (file, code) in [
+        ("vs.dxil", &d.VS),
+        ("ps.dxil", &d.PS),
+        ("ds.dxil", &d.DS),
+        ("hs.dxil", &d.HS),
+        ("gs.dxil", &d.GS),
+    ] {
+        let bytes = code_bytes(code);
+        if !bytes.is_empty() {
+            let _ = std::fs::write(dir.join(file), bytes);
+        }
+    }
+    let _ = std::fs::write(dir.join("root.bin"), root_blob);
+    let _ = std::fs::write(
+        dir.join("error.txt"),
+        format!("{:#010x}\n{}\n", e.code().0, e.message()),
+    );
+    let mut t = String::new();
+    let _ = writeln!(t, "api=CreateGraphicsPipelineState (D3D12_GRAPHICS_PIPELINE_STATE_DESC){}", if depth1.is_some() { "; created as a pipeline-state stream (DEPTH_STENCIL1, no CachedPSO)" } else { "" });
+    let _ = writeln!(t, "kind={kind}\nshaders={shaders:?}");
+    let sizes = [("VS", &d.VS), ("PS", &d.PS), ("DS", &d.DS), ("HS", &d.HS), ("GS", &d.GS)];
+    for (name, code) in sizes {
+        let _ = writeln!(t, "{name}_size={}", code.BytecodeLength);
+    }
+    let _ = writeln!(t, "root_signature_size={}", root_blob.len());
+    // SAFETY: the description's input layout points at live elements.
+    let elements: &[D3D12_INPUT_ELEMENT_DESC] = if d.InputLayout.pInputElementDescs.is_null() {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(d.InputLayout.pInputElementDescs, d.InputLayout.NumElements as usize) }
+    };
+    let _ = writeln!(t, "InputLayout.NumElements={}", elements.len());
+    for (i, el) in elements.iter().enumerate() {
+        // SAFETY: semantic names are NUL-terminated strings that outlive the description.
+        let name = if el.SemanticName.is_null() { String::new() } else { unsafe { el.SemanticName.to_string() }.unwrap_or_default() };
+        let _ = writeln!(
+            t,
+            "InputLayout[{i}]: SemanticName={name} SemanticIndex={} Format={} InputSlot={} AlignedByteOffset={} InputSlotClass={} InstanceDataStepRate={}",
+            el.SemanticIndex, el.Format.0, el.InputSlot, el.AlignedByteOffset, el.InputSlotClass.0, el.InstanceDataStepRate
+        );
+    }
+    let _ = writeln!(t, "IBStripCutValue={}", d.IBStripCutValue.0);
+    let _ = writeln!(t, "PrimitiveTopologyType={}", d.PrimitiveTopologyType.0);
+    let _ = writeln!(t, "NumRenderTargets={}", d.NumRenderTargets);
+    let formats: Vec<i32> = d.RTVFormats.iter().map(|f| f.0).collect();
+    let _ = writeln!(t, "RTVFormats={formats:?}\nDSVFormat={}", d.DSVFormat.0);
+    let _ = writeln!(t, "SampleDesc={:?}\nSampleMask={:#x}\nNodeMask={}", d.SampleDesc, d.SampleMask, d.NodeMask);
+    let _ = writeln!(t, "Flags={}\nCachedPSO.CachedBlobSizeInBytes={}", d.Flags.0, d.CachedPSO.CachedBlobSizeInBytes);
+    let _ = writeln!(t, "StreamOutput={:#?}", d.StreamOutput);
+    let _ = writeln!(t, "BlendState={:#?}", d.BlendState);
+    let _ = writeln!(t, "RasterizerState={:#?}", d.RasterizerState);
+    let _ = writeln!(t, "DepthStencilState={:#?}", d.DepthStencilState);
+    if let Some(depth1) = depth1 {
+        let _ = writeln!(t, "DepthStencilState1 (stream subobject)={depth1:#?}");
+    }
+    let _ = std::fs::write(dir.join("desc.txt"), t);
+    tracing::info!(dir = %dir.display(), "refused pipeline dumped");
 }
 
 /// The bytes of shader code (none for an absent stage).

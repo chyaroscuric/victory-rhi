@@ -27,6 +27,12 @@ pub(super) mod intersect;
 
 type Why = &'static str;
 
+/// Mesh emulation's part of the lowering (`meshemu.rs`).
+#[path = "lower_mesh.rs"]
+mod mesh;
+pub(super) use mesh::{BARY_NAME, BARY_ROW, host_barycentrics, host_mesh_shaders};
+pub use mesh::{set_host_barycentrics, set_host_mesh_shaders};
+
 /// How an interpolation evaluates an input channel.
 #[derive(Debug, Clone, Copy)]
 enum Eval {
@@ -59,6 +65,9 @@ pub(crate) struct Lowered {
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
     pub wave_size: Option<u32>,
+    /// An emulated mesh program: its layout and output signatures (the
+    /// per-vertex, then the per-primitive), for the vertex shader.
+    pub mesh_emu: Option<(super::shader::MeshLayout, Vec<SigElement>, Vec<SigElement>)>,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -264,6 +273,8 @@ fn half_shift(width: u32) -> u32 {
 
 struct Lower<'a> {
     s: Shader,
+    /// Mesh emulation: the dword where this group's outputs start.
+    mesh_group_at: Option<V>,
     x: &'a Parts<'a>,
     bad: &'a HashMap<Value, Why>,
     lane_fail: HashMap<Value, Why>,
@@ -2066,6 +2077,7 @@ impl<'a> Lower<'a> {
             pair_waves,
             pair_base: None,
             flat: None,
+            mesh_group_at: None,
             no_barrier,
             fence_only,
             half_outputs: half_outputs(&x.native.io, &x.outputs),
@@ -2802,7 +2814,12 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        let mesh_emu = self
+            .s
+            .mesh_layout
+            .map(|layout| (layout, self.s.outputs.clone(), self.s.prims.clone()));
         Ok(Lowered {
+            mesh_emu,
             wave_size,
             cmp_samplers,
             root_cbvs,
@@ -2921,9 +2938,15 @@ impl<'a> Lower<'a> {
             Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
-                let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
+                let Val::I32(mut g) = self.compute_id("groupId.i32", 94, 0) else {
                     unreachable!()
                 };
+                if !host_mesh_shaders() {
+                    // A piece of an emulated dispatch: the title's group.
+                    use super::shader::USER_MESH_BASE;
+                    let base = self.host_word(RootType::Other(USER_MESH_BASE), 0, 0);
+                    g = self.s.m.bin(self.s.entry, Bin::Add, g, base);
+                }
                 let n = self.s.m.i32(self.x.mesh_stride);
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
@@ -3112,6 +3135,9 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        if !host_barycentrics() {
+            return self.passed_barycentric(mode, index);
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -5219,8 +5245,19 @@ impl<'a> Lower<'a> {
             self.s.m.i32(mesh.max_vertices),
             self.s.m.i32(mesh.max_primitives),
         );
-        self.s
-            .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        if host_mesh_shaders() {
+            self.s
+                .op(e, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[v, p]);
+        } else {
+            // Emulated: every slot is written, so no count is needed.
+            let mesh = self.s.mesh.unwrap_or(mesh);
+            self.s.mesh_layout = Some(super::shader::MeshLayout::new(
+                &self.s.outputs,
+                &self.s.prims,
+                mesh.max_vertices,
+                mesh.max_primitives,
+            ));
+        }
         let flat = self.mesh_thread();
         let z = self.s.m.i32(0);
         // Every primitive of the declared count starts culled, also those
@@ -5239,14 +5276,7 @@ impl<'a> Lower<'a> {
             let guard = ((pass + 1) * threads > mesh.max_primitives)
                 .then(|| self.s.m.cmp(self.cur, pred::IULT, index, p));
             let at = self.begin_guarded(guard);
-            self.s.op(
-                self.cur,
-                "emitIndices",
-                Attr::NoUnwind,
-                void,
-                169,
-                &[index, z, z, z],
-            );
+            self.indices_out(index, [z, z, z]);
             self.end_guarded(at, &[]);
         }
         Ok(())
@@ -11449,6 +11479,16 @@ impl<'a> Lower<'a> {
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
     fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+        // A host without barycentrics (GTX 970) refuses every pipeline whose
+        // pixel shader calls attributeAtVertex (its feature flag): every
+        // vertex reads as the provoking one there (the element is constant),
+        // so such attributes are flat across a triangle.
+        if !host_barycentrics() {
+            let Val::I32(bits) = self.load_any_input(id, col) else {
+                unreachable!("load_any_input gives bits")
+            };
+            return self.s.m.cast(self.s.entry, Cast::Bitcast, bits, self.s.t.f32);
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -13150,6 +13190,27 @@ impl<'a> Lower<'a> {
                     .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x]);
                 x = self.as_int(f);
             }
+            if mesh && let Some(layout) = self.s.mesh_layout {
+                // Emulated: into the group's outputs, as bits.
+                let el = &mut elements(self, primitive)[id];
+                el.usage |= 1 << col;
+                let row = el.row.ok_or("a mesh output without a register")?;
+                // (The element's own column: elements share rows.)
+                let column = u32::from(el.col + col);
+                let (row0, dwords, base) = if primitive {
+                    (layout.prim_row0, layout.prim_dwords, layout.prim_base())
+                } else {
+                    (layout.vertex_row0, layout.vertex_dwords, 0)
+                };
+                let c = self.cur;
+                let lane = self.mesh_thread();
+                let size = self.s.m.i32(dwords);
+                let first = self.s.m.bin(c, Bin::Mul, lane, size);
+                let within = self.s.m.i32(base + (row - row0) * 4 + column);
+                let at = self.s.m.bin(c, Bin::Add, first, within);
+                self.mesh_out(at, x);
+                continue;
+            }
             let el = &mut elements(self, primitive)[id];
             el.usage |= 1 << col;
             let (suffix, x) = match el.comp {
@@ -13233,13 +13294,8 @@ impl<'a> Lower<'a> {
             }
             *slot = i;
         }
-        let mut args = vec![flat];
-        for i in indices {
-            args.push(self.s.m.select(c, culled, z, i));
-        }
-        let void = self.s.t.void;
-        self.s
-            .op(c, "emitIndices", Attr::NoUnwind, void, 169, &args);
+        let indices = indices.map(|i| self.s.m.select(c, culled, z, i));
+        self.indices_out(flat, indices);
         self.end_guarded(at, &[]);
         Ok(())
     }

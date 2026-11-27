@@ -100,6 +100,75 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 
+/// Mesh emulation (a host without mesh shaders, `set_host_mesh_shaders`):
+/// the root UAV `u<SLOT_MESH_OUT>` in [`ROOT_CBV_SPACE`] that a mesh
+/// program translated as a compute program writes its vertices, indices and
+/// primitive outputs to, group by group as [`MeshLayout`] says, and that the
+/// vertex shader drawing them (`meshemu.rs`) reads.
+pub const SLOT_MESH_OUT: u8 = 252;
+/// `RootType::Other` code of a user-data dword the host computes for an
+/// emulated mesh program: the title's number of the first group of the
+/// dispatch (a dispatch runs in pieces that fit the scratch buffer; group
+/// `g` of a piece writes at `g` of [`SLOT_MESH_OUT`] and is the title's
+/// group `g + base`).
+pub const USER_MESH_BASE: u32 = 0x105;
+
+/// Where an emulated mesh group's outputs lie in [`SLOT_MESH_OUT`], in
+/// dwords from the group's start (`group * group_dwords()`): its vertices
+/// (`vertex_dwords` each, register `r` column `c` of a vertex at
+/// `(r - vertex_row0) * 4 + c`), then one dword per primitive with its
+/// three vertex numbers (10 bits each; all 0 is a culled primitive), then
+/// its per-primitive outputs (`prim_dwords` each, from `prim_row0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MeshLayout {
+    pub max_vertices: u32,
+    pub max_primitives: u32,
+    pub vertex_row0: u32,
+    pub vertex_dwords: u32,
+    pub prim_row0: u32,
+    pub prim_dwords: u32,
+}
+
+impl MeshLayout {
+    /// The layout for these output signatures and maxima.
+    pub(crate) fn new(
+        outputs: &[SigElement],
+        prims: &[SigElement],
+        max_vertices: u32,
+        max_primitives: u32,
+    ) -> Self {
+        let rows = |els: &[SigElement]| {
+            let rows: Vec<u32> = els.iter().filter_map(|e| e.row).collect();
+            match (rows.iter().min(), rows.iter().max()) {
+                (Some(&lo), Some(&hi)) => (lo, (hi - lo + 1) * 4),
+                _ => (0, 0),
+            }
+        };
+        let (vertex_row0, vertex_dwords) = rows(outputs);
+        let (prim_row0, prim_dwords) = rows(prims);
+        MeshLayout {
+            max_vertices,
+            max_primitives,
+            vertex_row0,
+            vertex_dwords,
+            prim_row0,
+            prim_dwords,
+        }
+    }
+    /// First dword of the primitives' vertex numbers.
+    pub fn index_base(&self) -> u32 {
+        self.max_vertices * self.vertex_dwords
+    }
+    /// First dword of the per-primitive outputs.
+    pub fn prim_base(&self) -> u32 {
+        self.index_base() + self.max_primitives
+    }
+    /// Dwords a group takes.
+    pub fn group_dwords(&self) -> u32 {
+        self.prim_base() + self.max_primitives * self.prim_dwords
+    }
+}
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     /// ForceEarlyDepthStencil: HLSL's `[earlydepthstencil]` (no `SFI0` bit).
@@ -210,6 +279,9 @@ pub(crate) struct Shader {
     pub prims: Vec<SigElement>,
     /// A mesh shader (`threads` is its thread-group size).
     pub mesh: Option<Mesh>,
+    /// A mesh shader emitted as a compute program that writes its outputs
+    /// to [`SLOT_MESH_OUT`] as this says (a host without mesh shaders).
+    pub mesh_layout: Option<MeshLayout>,
     /// A geometry shader (the rectangle stage, `rect.rs`); `pixel` is false.
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
@@ -276,6 +348,7 @@ impl Shader {
             outputs: Vec::new(),
             prims: Vec::new(),
             mesh: None,
+            mesh_layout: None,
             geometry: None,
             user_data: 0,
             samplers: 0,
@@ -533,6 +606,13 @@ impl Shader {
 
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
+        // An emulated mesh program: a compute program of the same group
+        // size, without signatures or mesh state.
+        if self.mesh_layout.is_some() {
+            self.mesh = None;
+            self.outputs.clear();
+            self.prims.clear();
+        }
         if self.pixel {
             // Reading a per-vertex value with attributeAtVertex needs a
             // constant input, even when the source declaration was smooth.

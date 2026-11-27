@@ -978,6 +978,31 @@ fn create() -> windows::core::Result<Host> {
             let amd = crate::indirect::amd(&device);
             victory_shader::emit::set_host_rdna(amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64);
         }
+        // Mesh shaders: without them (the GTX 900 series and older, or
+        // `VICTORY_HOST_MESH=0`) mesh programs are translated as compute
+        // programs whose outputs a vertex shader draws
+        // (`victory_shader::emit::MeshEmu`).
+        {
+            let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            let mesh = !mesh_forced_off()
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, (&raw mut o7).cast(), size_of_val(&o7) as u32)
+                    .is_ok()
+                && o7.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
+            tracing::info!(mesh, "host mesh shaders (else emulated)");
+            victory_shader::emit::set_host_mesh_shaders(mesh);
+            // Barycentrics for pixel shaders: without them the mesh
+            // emulation's vertex shader passes them (`VICTORY_HOST_BARY=0`:
+            // as if the GPU had none).
+            let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+            let bary = !std::env::var("VICTORY_HOST_BARY").is_ok_and(|v| v == "0")
+                && device
+                    .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+                    .is_ok()
+                && o3.BarycentricsSupported.as_bool();
+            tracing::info!(bary, "host barycentrics (else passed by the mesh emulation)");
+            victory_shader::emit::set_host_barycentrics(bary);
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -4133,12 +4158,23 @@ fn hand_back(back: &[Declared]) {
     }
 }
 
+/// `VICTORY_HOST_MESH=0`: mesh programs are emulated even on a GPU that
+/// runs mesh shaders (to try the emulation on one).
+fn mesh_forced_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("VICTORY_HOST_MESH").is_ok_and(|v| v == "0"))
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
+            if mesh_forced_off() {
+                tracing::info!("host mesh shader support: off (VICTORY_HOST_MESH=0)");
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
             let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
                 HighestShaderModel: D3D_SHADER_MODEL_6_6,

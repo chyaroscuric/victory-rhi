@@ -44,7 +44,7 @@ pub(crate) mod batch;
 pub(crate) mod merge;
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
 cbuffer Record : register(b0) {
     uint kind;
     uint stride;
@@ -53,8 +53,16 @@ cbuffer Record : register(b0) {
     // Bit 0: a count buffer bounds the records. Bit 1: the records are a
     // window clamped ahead of their draws: one that asks for more than can
     // run is left empty and costs nothing.
+    // Bit 6: mesh records for mesh emulation (`crate::draw`'s emulated
+    // mesh pipelines): record i goes to byte 28 * i as a dispatch
+    // [x, 1, 1] of at most `emu_most` groups, then a draw [emu_vertices,
+    // x, 0, 0]; records past the count are written empty.
     uint has_count;
     uint count_offset;
+    // Bit 6's: vertices a group is drawn with, and the most groups a record
+    // runs (the rest is cut). Not set, and not read, without it.
+    uint emu_vertices;
+    uint emu_most;
 };
 ByteAddressBuffer src_args : register(t0);
 ByteAddressBuffer count_buf : register(t1);
@@ -91,6 +99,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     bool active = id.x < eff_count;
     uint src_at = args_offset + id.x * stride;
     uint dst_at = id.x * stride;
+    bool emu = (has_count & 64u) != 0;
+    if (emu) {
+        dst_at = id.x * 28u;
+    }
     uint cost = 0;
     uint asked = 0;
     uint2 draw_counts = uint2(0, 0);
@@ -138,6 +150,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         }
         asked = g.x;
         g = uint3(min(g.x, 65535u), min(g.y, 1u), min(g.z, 1u));
+        if (emu) {
+            g.x = min(g.x, emu_most);
+        }
         cost = g.x * g.y * g.z * 128u;
         groups = g;
     }
@@ -209,6 +224,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         budget.InterlockedAdd(8, all_asked, was);
     }
     if (!active) {
+        // Emulated mesh records are read one by one: the ones past the
+        // count are empty, not whatever the buffer held.
+        if (emu && id.x < records) {
+            dst_args.Store3(dst_at, uint3(0, 0, 0));
+            dst_args.Store4(dst_at + 12u, uint4(0, 0, 0, 0));
+        }
         return;
     }
     bool over = fits[gi] == 0;
@@ -224,9 +245,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         if (over) {
             groups = uint3(0, 0, 0);
         }
-        dst_args.Store3(dst_at, groups);
-        for (uint off = 12; off < stride; off += 4) {
-            dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+        if (emu) {
+            dst_args.Store3(dst_at, uint3(groups.x, groups.x > 0 ? 1u : 0u, groups.x > 0 ? 1u : 0u));
+            dst_args.Store4(dst_at + 12u, uint4(emu_vertices, groups.x, 0, 0));
+        } else {
+            dst_args.Store3(dst_at, groups);
+            for (uint off = 12; off < stride; off += 4) {
+                dst_args.Store(dst_at + off, src_args.Load(src_at + off));
+            }
         }
     }
 }
@@ -405,6 +431,38 @@ pub(crate) fn bound(
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
+thread_local! {
+    /// [`bound_mesh_emulated`]'s (vertices a group, most groups) while it
+    /// records its clamp.
+    static EMU: std::cell::Cell<Option<(u32, u32)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Bytes a record takes in [`bound_mesh_emulated`]'s scratch: a dispatch,
+/// then a draw.
+pub(crate) const EMU_RECORD: u32 = 28;
+
+/// [`bound`] for mesh records drawn by an emulated mesh pipeline
+/// (`crate::pipeline::host::EmuMesh`): record `i` comes out at byte
+/// `EMU_RECORD * i` as a dispatch `[x, 1, 1]` of at most `most` groups, then
+/// a draw `[vertices, x, 0, 0]` (one instance a group); records past the
+/// count are empty. Read one by one by indirect executions of one record.
+pub(crate) fn bound_mesh_emulated(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    count: Option<(&ID3D12Resource, u64)>,
+    (stride, records): (u32, u32),
+    (vertices, most): (u32, u32),
+) -> Option<ID3D12Resource> {
+    let spec = (10, stride, records);
+    validate_layout(spec, src.1, count.map(|(_, off)| off))?;
+    let bytes = u64::from(EMU_RECORD) * u64::from(records.max(1));
+    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    EMU.set(Some((vertices, most)));
+    let done = clamp_into(list, c, &dst, budget, src, count, spec, false);
+    EMU.set(None);
+    done.then_some(dst)
+}
+
 /// [`bound`] for a window of records clamped ahead of the draws that will
 /// read them (`crate::draw`'s windows; no count buffer). The records past
 /// the ones the title filled are whatever the buffer holds, and each
@@ -506,7 +564,12 @@ fn record_clamp_as(
         }
         None => (src_gpu, 0u32, 0u32),
     };
-    let constants = [kind, stride, records, args_offset, has_count | (u32::from(ahead) << 1), count_offset];
+    let emu = EMU.get().filter(|_| kind == 10);
+    let constants = [
+        kind, stride, records, args_offset,
+        has_count | (u32::from(ahead) << 1) | (u32::from(emu.is_some()) << 6),
+        count_offset, emu.map_or(0, |e| e.0), emu.map_or(0, |e| e.1),
+    ];
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion while `dst`
@@ -540,7 +603,7 @@ fn record_clamp_as(
         if records > 0 {
             l.SetComputeRootSignature(&c.root);
             l.SetPipelineState(&c.pso);
-            l.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             l.SetComputeRootShaderResourceView(1, src_gpu);
             l.SetComputeRootShaderResourceView(2, count_gpu);
             l.SetComputeRootUnorderedAccessView(3, dst_gpu);
@@ -616,7 +679,7 @@ pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12R
     make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
 }
 
-fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
+pub(crate) fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -2086,6 +2149,64 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         assert_eq!(validate_layout((0, 16, 1), 0, Some(6)), None);
         // Total byte size exceeding 32-bit ByteAddressBuffer indexing.
         assert_eq!(validate_layout((1, 20, u32::MAX), 0, None), None);
+    }
+
+    /// Mesh emulation's clamp (`bound_mesh_emulated`): each mesh record
+    /// comes out as a dispatch [x, 1, 1] of at most `most` groups and a
+    /// draw [vertices, x, 0, 0]; records past the count are empty, whatever
+    /// the scratch held.
+    #[test]
+    fn warp_emulated_mesh_records_become_a_dispatch_and_a_draw() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        const KIND_MESH: u32 = 10;
+        const STRIDE: u32 = 12;
+        let records: [[u32; 3]; 3] = [[40, 1, 1], [7, 1, 1], [9, 1, 1]];
+        let (src_buf, src_ptr, _) = warp.shared_buffer(256);
+        let (count_buf, count_ptr, _) = warp.shared_buffer(256);
+        let (_budget_buf, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (readback_buf, readback_ptr, _) = warp.shared_buffer(256);
+        let dst_buf = warp.default_uav(256);
+        // SAFETY: buffers mapped with the capacities above.
+        unsafe {
+            for (i, r) in records.iter().enumerate() {
+                for (w, v) in r.iter().enumerate() {
+                    (src_ptr as *mut u32).add(i * 3 + w).write_volatile(*v);
+                }
+            }
+            (count_ptr as *mut u32).write_volatile(2);
+            std::ptr::write_bytes(budget_ptr, 0, 256);
+            std::ptr::write_bytes(readback_ptr, 0xAB, 256);
+        }
+        EMU.set(Some((126 * 3, 32)));
+        let recorded = record_clamp_as(
+            &warp.clamp,
+            &warp.list,
+            (&dst_buf, D3D12_RESOURCE_STATE_COMMON),
+            budget_gpu,
+            (&src_buf, 0),
+            Some((&count_buf, 0)),
+            (KIND_MESH, STRIDE, records.len() as u32),
+            false,
+        );
+        EMU.set(None);
+        assert!(recorded);
+        // SAFETY: open command list; the clamp left `dst_buf` in `INDIRECT_ARGUMENT`.
+        unsafe {
+            warp.list.ResourceBarrier(&[transition(
+                &dst_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
+            warp.list.CopyBufferRegion(&readback_buf, 0, &dst_buf, 0, u64::from(EMU_RECORD) * 3);
+        }
+        warp.submit_and_wait();
+        // SAFETY: the work is done; a mapped buffer.
+        let out: Vec<u32> = unsafe { std::slice::from_raw_parts(readback_ptr.cast::<u32>().cast_const(), 21).to_vec() };
+        assert_eq!(&out[0..7], &[32, 1, 1, 378, 32, 0, 0], "40 groups: cut to 32");
+        assert_eq!(&out[7..14], &[7, 1, 1, 378, 7, 0, 0], "7 groups");
+        assert_eq!(&out[14..21], &[0; 7], "past the count: empty");
     }
 
     /// WARP D3D12 execution test proving:

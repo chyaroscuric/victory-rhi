@@ -523,6 +523,13 @@ pub(crate) struct State {
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
+    /// Mesh emulation, while its compute half is bound: the title's
+    /// graphics root arguments stand for the compute ones
+    /// ([`State::roots_ref`]), and [`State::host_word`] gives `mesh_base`.
+    mesh_emu_roots: bool,
+    mesh_base: u32,
+    /// Mesh emulation: the scratch buffer's address the halves bind.
+    mesh_out: u64,
     /// The records clamped in a batch, if later executions may still read
     /// them ([`batches`]).
     batch: Option<Batch>,
@@ -621,6 +628,31 @@ fn mesh_test() -> u8 {
         Ok("scissor") => 2,
         _ => 0,
     })
+}
+
+/// The scratch buffer emulated mesh programs write their outputs to and
+/// their vertex shader reads (`VICTORY_MESH_EMU_MB`, 128 MiB unless said):
+/// the buffer, its address and its size. One for the process: a dispatch
+/// larger than it runs in pieces, with UAV barriers between them, so lists
+/// that use it one after another need nothing more.
+// shortcut: two lists recorded on different threads that run at the same
+// time on the card would share it; the title submits its lists on one queue.
+pub(crate) fn mesh_scratch() -> Option<(&'static ID3D12Resource, u64, u64)> {
+    static MADE: std::sync::OnceLock<Option<(ID3D12Resource, u64, u64)>> = std::sync::OnceLock::new();
+    let made = MADE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_MESH_EMU_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(128)
+            .clamp(4, 2048);
+        let size = mb << 20;
+        let buffer = crate::host::host()?.uav_buffer(size)?;
+        // SAFETY: a live buffer.
+        let address = unsafe { buffer.GetGPUVirtualAddress() };
+        tracing::info!(mb, "mesh emulation: scratch buffer made");
+        Some((buffer, address, size))
+    });
+    made.as_ref().map(|(b, a, s)| (b, *a, *s))
 }
 
 /// `VICTORY_MESH_TEST=keep:<hex digits>[:<hex digits>]`: only the mesh
@@ -1648,6 +1680,9 @@ impl State {
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
         use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        if kind == victory_shader::emit::USER_MESH_BASE {
+            return self.mesh_base;
+        }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -2124,6 +2159,21 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_MESH_OUT {
+                    // Ours: an emulated mesh program's outputs.
+                    if self.mesh_out != 0 {
+                        // SAFETY: an open list; the buffer lives as long as
+                        // the process and the list holds it.
+                        unsafe {
+                            if compute {
+                                l.SetComputeRootUnorderedAccessView(param, self.mesh_out);
+                            } else {
+                                l.SetGraphicsRootUnorderedAccessView(param, self.mesh_out);
+                            }
+                        }
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -4331,6 +4381,18 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.emu.is_some()
+        {
+            if mesh_test() != 1 && mesh_kept(self.pipeline) && self.dispatch_mesh_emulated(list, p, x) {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "diagnostics")]
+                dropped(self.pipeline);
+            }
+            return;
+        }
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -4361,6 +4423,162 @@ impl State {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
+        }
+    }
+
+    /// A mesh dispatch of `x` groups with an emulated mesh pipeline
+    /// (`crate::pipeline::host::EmuMesh`), in pieces that fit the scratch
+    /// buffer ([`mesh_scratch`]): the compute half writes a piece's groups,
+    /// then the graphics half draws their triangles. False if nothing ran.
+    fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &crate::pipeline::host::HostPipeline, x: u32) -> bool {
+        let Some(emu) = p.emu.as_deref() else {
+            return false;
+        };
+        let Some((buffer, address, size)) = mesh_scratch() else {
+            return false;
+        };
+        list.keep(buffer);
+        let per_group = u64::from(emu.layout.group_dwords().max(1)) * 4;
+        let most = u32::try_from(size / per_group).unwrap_or(u32::MAX).clamp(1, 65_535);
+        let vertices = emu.layout.max_primitives * 3;
+        let l = &list.list;
+        let barrier = [crate::indirect::uav_barrier()];
+        let mut first = 0;
+        while first < x {
+            let n = (x - first).min(most);
+            // What the draw before read is done with before it is written.
+            // SAFETY: an open list.
+            unsafe { l.ResourceBarrier(&barrier) };
+            self.mesh_out = address;
+            self.mesh_base = first;
+            self.mesh_emu_roots = true;
+            let bound = self.bind(list, &emu.cs, true);
+            self.mesh_emu_roots = false;
+            if !bound {
+                self.mesh_out = 0;
+                return first > 0;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {n} (emulated, from group {first})"), true));
+            // SAFETY: an open list with everything set.
+            unsafe {
+                l.Dispatch(n, 1, 1);
+                l.ResourceBarrier(&barrier);
+            }
+            let drawn = self.prepare_for(list, false, true);
+            if drawn {
+                self.mesh_scissor(list, true);
+                // SAFETY: as above.
+                unsafe {
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    l.DrawInstanced(vertices, n, 0, 0);
+                }
+                self.mesh_scissor(list, false);
+                self.restore_topology(list);
+            }
+            self.mesh_out = 0;
+            self.mesh_base = 0;
+            if !drawn {
+                return first > 0;
+            }
+            first += n;
+        }
+        true
+    }
+
+    /// Indirect mesh records `stride` bytes apart from `src` (at most `max`,
+    /// bounded by `count` when given) with an emulated mesh pipeline: the
+    /// clamp writes each as a dispatch and a draw
+    /// ([`crate::indirect::bound_mesh_emulated`]; at most as many groups as
+    /// the scratch buffer holds), then each record's groups are written by
+    /// the compute half and drawn, one record at a time. False if nothing
+    /// ran.
+    fn execute_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &crate::pipeline::host::HostPipeline,
+        src: (&ID3D12Resource, u64),
+        count: Option<(&ID3D12Resource, u64)>,
+        (stride, max): (u32, u32),
+    ) -> bool {
+        /// Records run one by one: a call with more runs these and drops
+        /// the rest.
+        // shortcut: the title's mesh executions are mostly single records.
+        const MOST_RECORDS: u32 = 256;
+        let Some(emu) = p.emu.as_deref() else {
+            return false;
+        };
+        let Some((scratch, address, size)) = mesh_scratch() else {
+            return false;
+        };
+        list.keep(scratch);
+        if max > MOST_RECORDS {
+            once!(max, "an indirect mesh execution with more records than mesh emulation runs: the rest are dropped");
+        }
+        let records = max.clamp(1, MOST_RECORDS);
+        let per_group = u64::from(emu.layout.group_dwords().max(1)) * 4;
+        let most = u32::try_from(size / per_group).unwrap_or(u32::MAX).clamp(1, 65_535);
+        let vertices = emu.layout.max_primitives * 3;
+        let Some(bounded) =
+            crate::indirect::bound_mesh_emulated(list, src, count, (stride, records), (vertices, most))
+        else {
+            return false;
+        };
+        // The clamp bound a compute pipeline and root signature of its own.
+        self.host_pipeline = 0;
+        self.host_roots[1] = 0;
+        let record = crate::indirect::EMU_RECORD;
+        let (Some(dispatch), Some(draw)) = (host_signature(2, record), host_signature(0, record)) else {
+            return false;
+        };
+        let l = &list.list;
+        let barrier = [crate::indirect::uav_barrier()];
+        for i in 0..records {
+            let at = u64::from(record * i);
+            // SAFETY: an open list.
+            unsafe { l.ResourceBarrier(&barrier) };
+            self.mesh_out = address;
+            self.mesh_base = 0;
+            self.mesh_emu_roots = true;
+            let bound = self.bind(list, &emu.cs, true);
+            self.mesh_emu_roots = false;
+            if !bound {
+                self.mesh_out = 0;
+                return i > 0;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("indirect mesh record {i} (emulated)"), true));
+            // SAFETY: an open list with everything set; the list keeps the
+            // clamp's scratch buffer.
+            unsafe {
+                l.ExecuteIndirect(&dispatch, 1, &bounded, at, None, 0);
+                l.ResourceBarrier(&barrier);
+            }
+            let drawn = self.prepare_for(list, false, true);
+            if drawn {
+                self.mesh_scissor(list, true);
+                // SAFETY: as above.
+                unsafe {
+                    l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+                    l.ExecuteIndirect(&draw, 1, &bounded, at + 12, None, 0);
+                }
+                self.mesh_scissor(list, false);
+                self.restore_topology(list);
+            }
+            self.mesh_out = 0;
+            if !drawn {
+                return i > 0;
+            }
+        }
+        true
+    }
+
+    /// The title's topology again on the host list (after a draw of ours
+    /// that set another).
+    fn restore_topology(&mut self, list: &HostList) {
+        if self.topology_set {
+            let topology = self.topology;
+            self.set_topology(list, topology);
         }
     }
 
@@ -4433,7 +4651,7 @@ impl State {
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
-        if compute {
+        if compute && !self.mesh_emu_roots {
             &self.compute
         } else {
             &self.graphics
@@ -5186,6 +5404,27 @@ impl State {
             },
             None => None,
         };
+        // An emulated mesh pipeline: its records one by one, each a
+        // dispatch of the compute half and a draw of what it wrote.
+        if kind == MESH && p.emu.is_some() {
+            if mesh_test() == 1 || !mesh_kept(self.pipeline) {
+                why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
+                return false;
+            }
+            self.window = None;
+            args.refresh(list, arguments, len);
+            if let Some((s, at)) = &counter {
+                s.refresh(list, *at, 4);
+            }
+            let count_arg = counter.as_ref().map(|(s, at)| (&s.buffer, s.offset(*at)));
+            let ran = self.execute_mesh_emulated(list, p, (&args.buffer, args.offset(arguments)), count_arg, (stride, max));
+            if ran {
+                DRAWN.fetch_add(1, Ordering::Relaxed);
+            } else {
+                why("emulated mesh records not run");
+            }
+            return ran;
+        }
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()

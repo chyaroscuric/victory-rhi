@@ -97,6 +97,8 @@ mod own_bits;
 #[cfg(all(test, windows))]
 mod permlane_tests;
 mod rect;
+mod barygs;
+mod meshemu;
 mod sampler;
 mod shader;
 mod threading;
@@ -121,11 +123,15 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_rdna};
+pub use meshemu::vertex_shader_for;
 pub use rect::rect_list_gs;
+pub use barygs::{barycentric_gs, reads_passed_barycentrics};
+pub use lower::{set_host_barycentrics, set_host_mesh_shaders};
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
+    MeshLayout, SLOT_MESH_OUT, USER_MESH_BASE,
 };
 
 /// The loop limit without an override: 2^20.
@@ -377,6 +383,8 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.push(u8::from(lower::host_mesh_shaders()));
+    out.push(u8::from(lower::host_barycentrics()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -436,6 +444,22 @@ pub struct HostShader {
     pub root_uavs: Vec<u8>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
+    /// A mesh program translated for a host without mesh shaders: a compute
+    /// program writing its outputs to `u<SLOT_MESH_OUT>`, and the vertex
+    /// shader that draws them.
+    pub mesh_emu: Option<MeshEmu>,
+}
+
+/// What draws an emulated mesh program's outputs ([`HostShader::mesh_emu`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshEmu {
+    pub layout: MeshLayout,
+    /// The vertex shader (a DXIL container), drawn with `max_primitives * 3`
+    /// vertices and one instance per group: vertex `n` of instance `g` is
+    /// corner `n % 3` of primitive `n / 3` of group `g`. Its output
+    /// signature is the mesh program's per-vertex and per-primitive outputs
+    /// together.
+    pub vs: Vec<u8>,
 }
 
 impl HostShader {
@@ -1072,6 +1096,13 @@ fn emit_program_plain(
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let wave_size = l.wave_size;
+    let mesh_emu = match l.mesh_emu {
+        Some((layout, outputs, prims)) => Some(MeshEmu {
+            layout,
+            vs: meshemu::build(layout, outputs, prims)?,
+        }),
+        None => None,
+    };
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,
@@ -1093,6 +1124,7 @@ fn emit_program_plain(
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
         root_indexed_views: res.root_indexed_views.clone(),
+        mesh_emu,
     };
     Ok((shader, wave_size))
 }
@@ -1101,7 +1133,17 @@ fn emit_program_plain(
 /// beside an integer can be explicitly constant, as can a float on its own.
 /// OSG1 supplies the physical rows and columns used to match both tables.
 fn vertex_output_interpolation(
+    data: &[u8],
+    outputs: &mut [container::SigElement],
+) -> Result<(), ShaderError> {
+    signature_interpolation(data, false, outputs)
+}
+
+/// The same for the input side of a pixel shader's PSV0 (`input`), or the
+/// output side of a vertex shader's.
+fn signature_interpolation(
     mut data: &[u8],
+    input: bool,
     outputs: &mut [container::SigElement],
 ) -> Result<(), ShaderError> {
     const TRUNCATED: ShaderError =
@@ -1118,7 +1160,8 @@ fn vertex_output_interpolation(
     let info = take(&mut data, info_size)?;
     // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
     // these stage and signature count fields.
-    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+    let (stage, present) = if input { (0, info.get(28)) } else { (1, info.get(29)) };
+    if info.len() < 36 || info[24] != stage || present == Some(&0) {
         return Ok(());
     }
     let resources = size(&mut data)?;
@@ -1136,7 +1179,12 @@ fn vertex_output_interpolation(
     }
     let count = usize::from(info[28]) + usize::from(info[29]);
     let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
-    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+    let (skip, count) = if input {
+        (0, usize::from(info[28]))
+    } else {
+        (usize::from(info[28]), usize::from(info[29]))
+    };
+    for record in elements.chunks_exact(stride).skip(skip).take(count) {
         let packed = record[10];
         if packed & 0x40 == 0 {
             continue;
@@ -1992,6 +2040,7 @@ mod tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_emu: None,
         };
         let file = |var: &str, stage| {
             std::env::var(var).ok().map(|p| super::HostShader {
@@ -2004,6 +2053,7 @@ mod tests {
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
                 root_indexed_views: Vec::new(),
+                mesh_emu: None,
             })
         };
         let ps = file("VICTORY_REF_PS", crate::HwStage::Ps).unwrap_or(ps);
@@ -2613,6 +2663,7 @@ mod tests {
             root_srvs: l.root_srvs,
             root_uavs: l.root_uavs,
             root_indexed_views: Vec::new(),
+            mesh_emu: None,
         };
         let (root, pso) = host.compute_pipeline(&cs).unwrap();
         // Twelve dwords: the loads below run across the view's end.
@@ -2766,6 +2817,7 @@ mod tests {
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
                 root_indexed_views: Vec::new(),
+                mesh_emu: None,
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
             let inputs: Vec<u32> = [
@@ -3182,6 +3234,7 @@ mod barycentric_tests {
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
             root_indexed_views: Vec::new(),
+            mesh_emu: None,
         };
         validate(&vs);
         // One triangle covers an 8x8 target, with attribute values 2, 6, 10.

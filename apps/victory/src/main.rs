@@ -15,6 +15,37 @@ mod warm;
 
 use std::path::PathBuf;
 
+/// D3D12 Agility SDK (GTX 970 / Windows 10): translated shaders are SM 6.6 and
+/// bind through directly indexed heaps, which the runtime built into Windows 10
+/// refuses. With these exports `d3d12.dll` loads `D3D12Core.dll` from `.\D3D12\`
+/// beside the executable when one is there, else the system's (Windows 11).
+/// `VICTORY_D3D12_SDK_VERSION` at build time overrides the number (1.606.x -> 606).
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+#[used]
+pub static D3D12SDKVersion: u32 = match option_env!("VICTORY_D3D12_SDK_VERSION") {
+    Some(v) => parse_u32(v),
+    None => 606,
+};
+
+/// Where `d3d12.dll` looks for the Agility SDK runtime, relative to the executable.
+#[unsafe(no_mangle)]
+#[allow(non_upper_case_globals)]
+#[used]
+pub static D3D12SDKPath: &[u8; 9] = b".\\D3D12\\\0";
+
+const fn parse_u32(s: &str) -> u32 {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut n = 0u32;
+    while i < b.len() {
+        assert!(b[i].is_ascii_digit(), "VICTORY_D3D12_SDK_VERSION: digits only");
+        n = n * 10 + (b[i] - b'0') as u32;
+        i += 1;
+    }
+    n
+}
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 

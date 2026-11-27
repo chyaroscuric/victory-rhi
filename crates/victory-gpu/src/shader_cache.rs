@@ -286,6 +286,23 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    // Mesh emulation (`victory_shader::emit::MeshEmu`), only when there is
+    // one: an entry without it reads as before.
+    if let Some(emu) = &s.mesh_emu {
+        let l = &emu.layout;
+        for value in [
+            l.max_vertices,
+            l.max_primitives,
+            l.vertex_row0,
+            l.vertex_dwords,
+            l.prim_row0,
+            l.prim_dwords,
+        ] {
+            word(&mut out, value);
+        }
+        word(&mut out, emu.vs.len() as u32);
+        out.extend(&emu.vs);
+    }
     out
 }
 
@@ -354,6 +371,19 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             shift: u8::try_from(r.word()?).ok().filter(|&s| s < 32)?,
         });
     }
+    let mesh_emu = if r.0.is_empty() {
+        None
+    } else {
+        let layout = victory_shader::emit::MeshLayout {
+            max_vertices: r.word()?,
+            max_primitives: r.word()?,
+            vertex_row0: r.word()?,
+            vertex_dwords: r.word()?,
+            prim_row0: r.word()?,
+            prim_dwords: r.word()?,
+        };
+        Some(victory_shader::emit::MeshEmu { layout, vs: r.list()? })
+    };
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -364,6 +394,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_srvs,
         root_uavs,
         root_indexed_views,
+        mesh_emu,
     })
 }
 
@@ -398,6 +429,17 @@ mod tests {
                 byte_offset: 32,
                 shift: 5,
             }],
+            mesh_emu: Some(victory_shader::emit::MeshEmu {
+                layout: victory_shader::emit::MeshLayout {
+                    max_vertices: 64,
+                    max_primitives: 126,
+                    vertex_row0: 0,
+                    vertex_dwords: 12,
+                    prim_row0: 3,
+                    prim_dwords: 4,
+                },
+                vs: b"DXBC of a vertex shader".to_vec(),
+            }),
         }
     }
 
