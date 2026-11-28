@@ -319,7 +319,8 @@ static ALLOC_BLOCK_INFO: Shadow = Shadow::new(
 );
 /// `0x369A50 (context, phase)`: first a pass change (`0x50403A0`, not modelled), then `[ctx + 8] = phase` and, when
 /// `[ctx + 0x12188]` is not null, `[that + 8] = phase`. Snapshot of those two dwords; skipped if the pass change moved
-/// `[ctx + 0x12188]`.
+/// `[ctx + 0x12188]`. The pass change can flush pending barriers (list slot `0x490`): its calls are not compared
+/// (in the opening 28,386 of 159,415 calls did, seen once translation ran in place, `VICTORY_THIN=0`).
 static PHASE_SET: Shadow = Shadow::new(
     "PHASE_SET",
     ShadowSite {
@@ -1119,7 +1120,7 @@ extern "win64" fn phase_w(ctx: usize, phase: u32) {
             if obj != 0 {
                 put_u32(&mut scratch[1], 0, phase);
             }
-            Expect::Written
+            Expect::WrittenOnly
         },
         args!(ctx, phase),
     );

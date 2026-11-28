@@ -10,6 +10,7 @@
 
 pub mod batch;
 pub mod batch2;
+pub mod batch3;
 pub mod calllog;
 pub mod descriptor_flush;
 pub mod shadow;
@@ -164,6 +165,7 @@ pub fn install_hooks(base: usize, size: usize) {
     descriptor_flush::install(base, size);
     batch::install(base, size);
     batch2::install(base, size);
+    batch3::install(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is).
@@ -185,6 +187,9 @@ pub(crate) fn log_summary() {
     }
     if let Some(line) = batch2::summary() {
         tracing::info!("shadow (batch 2), since the start: {line}");
+    }
+    if let Some(line) = batch3::summary() {
+        tracing::info!("shadow (batch 3), since the start: {line}");
     }
 }
 

@@ -28,6 +28,8 @@ pub enum Expect<R> {
     Written,
     /// The function must return this too.
     Ret(R),
+    /// Only the regions are compared: the device and list calls come from a callee the model leaves out.
+    WrittenOnly,
 }
 
 /// `len` bytes at `addr`. The caller names only memory the original function itself writes or reads.
@@ -118,6 +120,9 @@ pub fn shadow_snap<R: Copy + PartialEq + Debug>(
             }
         }
         diff(regions, &scratch, &after)?;
+        if expect == Expect::WrittenOnly {
+            return Ok(());
+        }
         calllog::compare(&orig_log, &ours_log)
     })();
     stats.verdict(verdict, inputs, || {

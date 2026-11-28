@@ -3096,6 +3096,7 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    crate::hooks::calllog::note2(crate::hooks::calllog::CREATE_COMMITTED3, [u64::from(heap_flags), u64::from(_layout), u64::from(_castable_count)], 0, heap.cast(), size_of::<HeapProperties>(), desc.cast(), size_of::<ResourceDesc>());
     const COMMON: u32 = 0;
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
@@ -3154,6 +3155,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_AT_ADDRESS, [address, u64::from(layout), 0, 0], 0, desc.cast(), size_of::<ResourceDesc>());
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -3755,6 +3757,31 @@ mod tests {
             create(device, 0, &desc, u32::MAX, null, &RESOURCE_IIDS[0], &mut r),
             0
         );
+    }
+
+    #[test]
+    fn resource_creation_is_noted_for_the_shadow_log() {
+        use crate::hooks::calllog;
+        calllog::ANY.store(true, std::sync::atomic::Ordering::Relaxed);
+        let desc = buffer(0x1_0000);
+        let memory = vec![0u8; 0x1_0000];
+        let address = memory.as_ptr() as u64;
+        let mut r = std::ptr::null();
+        let null: *const c_void = std::ptr::null();
+        let this: This = std::ptr::null();
+        let (hr, log) = calllog::scope(|| {
+            create_at_address(this, address, &desc, 7, null, &RESOURCE_IIDS[0], &mut r)
+        });
+        assert_eq!(hr, 0);
+        let [call] = &log[..] else { panic!("one call: {log:?}") };
+        assert_eq!((call.slot, call.args), (calllog::CREATE_AT_ADDRESS, [address, 7, 0, 0]));
+        assert_eq!(call.desc.as_ref().map(Vec::len), Some(size_of::<ResourceDesc>()));
+        let release = crate::object::slot::<extern "system" fn(This) -> u32>(r, 0x10);
+        release(r);
+        // outside a scope nothing is kept
+        let mut r2 = std::ptr::null();
+        let _ = create_at_address(this, address, &desc, 7, null, &RESOURCE_IIDS[0], &mut r2);
+        crate::object::slot::<extern "system" fn(This) -> u32>(r2, 0x10)(r2);
     }
 
     #[test]

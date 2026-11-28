@@ -1606,6 +1606,7 @@ pub(crate) extern "system" fn create_placed_uav(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    crate::hooks::calllog::note2(crate::hooks::calllog::PLACED_UAV, [0; 3], handle, resource.cast(), 56, desc.cast(), 64);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(true, resource, desc));
     }

@@ -46,6 +46,13 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
   `VICTORY_HOOK_SHADOW_ALL=1` for the whole batch (`hooks/batch.rs`); the summary has a `shadow, since the start:` line
   with calls, matches, mismatches and skipped cases per function. Functions that pop free lists or write shared state
   are shadowed by taking their result (the handle) as an input.
+  Batch 2 (`hooks/batch2.rs`) adds *snapshot shadowing* (`hooks/snap.rs`): the regions a function writes are copied before
+  the call and compared with what ours expects. Batch 3 (`hooks/batch3.rs`) adds the *list-call log* (the layer's
+  command-list methods note slot, list and arguments, with the contents of constants, views and barrier groups) next to the
+  device log, and models that read the memory they write through the snapshot (`Mem`) so that a model can call another model
+  (a dispatch wrapper flushes first). `VICTORY_HOOK_SHADOW_ALL=1` turns on all three batches; the summary has `shadow`,
+  `shadow (batch 2)` and `shadow (batch 3)` lines. What cannot be shadowed (shared free lists, the ring and its reference
+  counts, cross-thread handshakes) is written down for the replacement in rhi-map section 10.
 
 ## Step 1: the descriptor flush `0x4ECC830` (first replacement)
 

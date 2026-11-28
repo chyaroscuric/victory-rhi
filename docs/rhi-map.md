@@ -532,3 +532,95 @@ world, per frame:
 - **Command lists:** 620 of 625 come from `CreateCommandListX` called at `0x17F6D3B`; the pool at `[0x75E7360]` does
   not hold the layer's list objects directly (its layout is still open).
 - Still open: when the read-back rings are read, the inline headers' top byte, the streaming pool's reuse timing.
+
+## 10. Batch 3: the descriptor subsystem as a replacement has to reproduce it
+
+Written from the disassembly while adding shadow batch 3 (`hooks/batch3.rs`); the models were checked against the
+title's own instructions run in an interpreter (760 random cases, 0 differences; vector files stay outside the repository).
+
+### 10.1 Corrections to sections 6, 8 and 9
+
+- `0x4DA8E70` and `0x4E6D0A0` are **not** ring bumpers: they only record a raw CBV in the context (per-context writes,
+  shadowed). The ring is bumped by `0x4D9F200`, `0x4D9F510` (graphics list object `L = ctx + 0x12780`) and `0x4EECCB0`
+  (the compute list object `ctx + 0x12300`), through `0x4D9F3E0` / `0x4E32420`.
+- The hot census callers sit in: `0x4D9DE06` in `0x4D9DCE0` (placed buffer SRV, 2,495 a frame), `0x4D9F369` in `0x4D9F200`
+  (copy into the ring, then the same placed SRV, 1,566), `0x4D9F627` in `0x4D9F510` (CBV, 58), `0x4E32624` in `0x4E32500`
+  (compute twin of `0x4D9DCE0`, 94), and `0x4E31BB0` (scratch SRV through device `0x230` and its copy through `0xC0`).
+- Direct `Dispatch` (list slot `0x70`) is reached by **tail jumps**: the census return addresses `0x4E80443`, `0x4E806AC`,
+  `0x4E3D1AF` are the instructions after `call 0x56A20` (the dispatch wrapper of the main list, flushes with `0x248C2A0`)
+  and `0x2951BA` after `call 0x13E340` (the wrapper of the compute list at `[ctx + 0x12348]`, flushes with `0x248C6B0`).
+  Both wrappers end in `jmp [list vtable + 0x70]`.
+- A context has **two** command-list pointers: the main list `[ctx + 0x127C8]` (made lazily by `0x188430`, list object
+  `ctx + 0x12780`) and a compute list `[ctx + 0x12348]` (made by `0x2474A90`, list object `ctx + 0x12300`). The compute
+  flushes `0x248C2A0` (main) and `0x248C6B0` (compute list) are twins with different context offsets (see `Flavor`).
+- `0x4D9F3C0` (element size in bits, table `0x61ED5B8`) and `0x4D9DEB0` (table `0x61EDB9C`) are different tables; the placed
+  buffer view uses the first for its element count and the second for the dword at `+0x30` of its description.
+
+### 10.2 Shadowed (batch 3: `VICTORY_HOOK_<NAME>=check`, all with `VICTORY_HOOK_SHADOW_ALL=1`)
+
+| Switch | RVA | Contract (what the replacement must reproduce) |
+|---|---|---|
+| `PLACED_BUF_SRV` | `0x4D9DCE0` | `(L, slot, cpu address, size, stride, format)`: `rec = L + (slot >> 2) * 32 + 0x1FA20`, `[L + idx*8 - 0x12740] = rec`, device `0x230` with a buffer description (width = size, 1x1x1, format pair `[0x615C080]` twice) and view `{format, buffer, 0x1688, first 0, size / element, stride, raw flag (stride 0 and format 0x27), remapped address, +0x30 = table `0x61EDB9C`}` at handle `[rec + 0x18]`; dirty bit `slot & 3` in `[L - 0x12760]` |
+| `PLACED_BUF_SRV_C` | `0x4E32500` | the same on the compute list object: `[L - 0x122C0]`, `[L - 0x122E0]` |
+| `SCRATCH_SRV_COPY` | `0x4E31BB0` | one-element placed SRV (width/stride `0x7FC`) on the thread's scratch slot (`[0x75E75A0 + (byte [tls0+0x1294] + bit 2 of [tls0+0x12D8]) * 8]`), then `CopyDescriptorsSimple(1, [owner + 0x10] + index * [0x75E7000], scratch, 0)`; first use of a thread (`byte [[tls + [0x6E08B2C]*8] + 8] == 0`) initialises it first (skipped) |
+| `CBV_RECORD` | `0x4DA8E70` | `(L, slot, base, offset, size)`: record `L + idx * 64 - 0xB340` (`+8` size >> 4, `+0xC` word `(old & 0xF000) \| 0x10`, `+0x14` offset, `+0x20` 0), CBV `{base + offset, (size + 15) & ~15}` at `[rec + 0x38]` (device `0x88`), dirty bit `0x1000 << (slot & 3)`, `[L + idx*8 - 0xD240] = rec` |
+| `CBV_RECORD_C` | `0x4E6D0A0` | the same with `-0xAEC0` / `-0x122E0` / `-0xCDC0` |
+| `FORMAT_ELEM` | `0x4D9DEB0` | table `0x61EDB9C` by format code, 0 for codes <= 0 (signed byte) |
+| `BARRIER_ADD` | `0x95E0` | `(L, **desc)`: group/barrier arrays of 8.3 (`L + 0x1B1A0` groups, `+0x1B1AC` barriers, groups at `+0xA0`, 40-byte barriers at `+0x11178 + n*40`), `ctx + 0x24 \|= 2`; a full array flushes first |
+| `BARRIER_FLUSH` | `0x320E0` | `list->0x490(count, L + 0xA0)` then clear `[L + 0x1B1A0]` (16 bytes) and `[L + 0x1B1B0]` |
+| `COMPUTE_FLUSH` / `COMPUTE_FLUSH_L` | `0x248C2A0` / `0x248C6B0` | pipeline (0xC8, copy of 32 bytes to `list + 0x544`; main flush also `[ctx+0x123B0] = 0`, lane0 `= 0x3FFFFFDFFFF`, and keeps a pipeline whose `[state+0x50] >> 56 & 3 == 2`), root signature (0x108, sets mask bits 36-38), barrier groups, the four tables (0x118 `(param, address)`; dirty bits `0x1011 << i`, bit 17 resends), root SRVs/UAVs (0x158/0x168 from `ctx + 0xDAC0/0xDB00`), constants (0x138), mask cleared |
+| `DISPATCH_G` / `DISPATCH_C` | `0x56A20` / `0x13E340` | `(ctx, x, y, z)`: merge dirty bits (`DISPATCH_G`: `(ctx[0x20] & [0x615C3A0 lanes]) \| [ctx+0x12520/28]`), flush, `Dispatch(list, x, y, z)` |
+| `INDIRECT_G` / `INDIRECT_G_RING` / `INDIRECT_MESH` | `0x248CA90` / `0x248CBE0` / `0x248CD20` | the same prologue, then `ExecuteIndirect(list, sig, 1, resource, offset, 0, 0)` with `[0x75E75F0]` or `[0x75E75E8]` |
+
+Skipped inside these models (counted as `skipped`): a table with no pending address (the flush builds a ring-resident copy of the
+descriptors through `0x2484AA0` / `0x248CA60` and `0x4D9EFC0` / `0x4EEC8D0`), the pre-draw callback `[ctx + 0x122C0]`, lazy list creation,
+full barrier arrays, a thread's first scratch use, and lists with room for inline packets.
+
+### 10.3 What cannot be shadowed, and what the replacement has to reproduce
+
+- **Main free list** (pop `0x55AC240 (void** out)`, reached through the stub `0x6DE60`; 28 call sites in 12 functions: `0x6DC20`,
+  `0x6EB900`, `0x15E6C70`, `0x1647460`, `0x2478440` (17), `0x4EC5A70`, `0x4EC5BB0`, `0x501F530`, `0x56AC000`, `0x5B54C30`, `0x5BDB950`,
+  `0x5C4D730`). Globals: `[0x75E74E0]` the heap object `0x75E7378` (stride at `+0x30`), `[0x75E74E8]` the base pointer of the
+  descriptor memory, `[0x75E74F0]` the head qword: low dword the index of the first free slot (`0xFFFFFFFF` = empty), high dword a tag.
+  Built by `0x555E340 (count)`: slot `k` holds the dword `k + 1`, the last one `0xFFFFFFFF`, head `0`, tag `0`; index 0 is a real
+  slot (handle = base). **Pop:** read head, `next = dword at base + index * stride`, `lock cmpxchg` the head to `(tag, next)` (the tag
+  is *kept*), retry on failure; `*out = base + index * stride`, or `0` when empty. **Push `0x4FB0580 (pointer)`** (thunks `0x4FB0570`
+  from the buffer destructor `0x4FAFE10`, `0x108670` from `0x4FAFEF0` and `0x1B788D0`): `index = (pointer - base) / stride`, write the
+  old head's low dword into the slot's first dword, `lock cmpxchg` the head to `(tag + 1, index)`: **only push advances the tag**
+  (`+ (1 << 32)`, wrapping in 32 bits), which is what protects the pop's stale `next`. Lock-free, no lock anywhere; callable from any
+  thread (job workers). Not shadow-safe: it changes shared state and its result depends on every other thread's pushes and pops.
+  A replacement must keep the head word and the slot layout (the title writes the next-index into a freed slot itself) or take over
+  all 28 pop sites and the push thunks at once.
+- **RTV and DSV slots** `0x2474350` / `0x24743C0` `(void** out)`: the same code over `[0x75E7510] / [0x75E7518] / [0x75E7520]` (heap object `0x75E7450`,
+  4,096 entries) and `[0x75E7528] / [0x75E7530] / [0x75E7538]` (heap object `0x75E7498`, 2,048). Reached through the one-instruction thunks
+  `0xCC2A60` (from the RTV creation `0xCC2960`) and `0x14A6A30` (from the DSV creation `0x14A6940`). No push was found for either (they are
+  never given back).
+- **Ring allocation** `0x4D9F3E0 (ctx, size, alignment)` -> `0x4D9F450 (L, size, align)`: first `0x4D9D990` (the per-context down-bump of
+  batch 2: cursor `[L + 0x90]`, room `[L + 0x98]`); when it has no room, the slow path takes a new ring block (`0x49B0`, shared ring
+  state), sets `[L + 0x88]` (node), cursor and room, retries, and drops the old node's reference (`0x4DA9F80`: `dec [node + 0x20]`, at zero
+  the node goes on the context's list `[ctx + 0x12200]`, count `[ctx + 0x12208]`); then `0x4D9F420` adds one to the block's counter
+  `[0x75DF1C0] + ((ptr - [0x75DF1B8]) / [0x75DF1CC]) * 0x58 + 0x20` (plain `inc`). The fast path is per-context; the slow path and the
+  node drops are shared. `0x4E32420` / `0x4E32440` are the compute-list twins.
+- **`0x4D9F200 (L, slot, data, size)`**: ring block of `size` bytes (16-aligned), copy of the data (four 32-byte moves for `0x80`, `0x5F40560`
+  otherwise), node record `0x4430 (ctx, slot, ptr, 0)`, then the `PLACED_BUF_SRV` body for a raw buffer view (format `0x27`) at the ring
+  address; returns the slot record. **`0x4D9F510 (L, slot, data, size)`**: ring block, copy, node record `0x6B10`, then the `CBV_RECORD` fields
+  with the GPU address `[0x75DF138] + (ptr - [0x75DF1B8])` and `+0x14` = that offset, CBV through device `0x88` (no dirty bit, no table
+  pointer: the caller sets them). **`0x4EECCB0`** is its compute twin. Not shadowed: the ring allocation above plus `0x4430` / `0x6B10 (L, slot,
+  node, flag)`, which replace `[L + slot*8 + 0xE800]` (the previous node's reference is dropped with `0x4DA9F50`) and, with the flag set and
+  `[ctx + 0x12198]` clear of `0xC000000`, test ring pressure (`0x4E88F60`) and may **spin** on `[ctx + 0x12198]` until another thread moved
+  it to `0x2000000` (`0x37A50`, a `lock cmpxchg` loop) before retiring (`0x56CB0`). Cross-thread by design. A replacement keeps the node
+  reference counts and that handshake, or replaces the ring (rhi-map 7.6, hook 2) and all three writers together.
+- **Ring-resident table copies** `0x2484AA0 (L, out, count)` / `0x248CA60` and the fillers `0x4D9EFC0` / `0x4EEC8D0`: reached from the flushes
+  when a table has no pending address; one ring block of `count * [0x75E7000]` bytes, descriptors copied from the table object (`+0x18...`,
+  dimension and slot packed in dwords, null descriptors from `0x75E7540[dim]`), the address `+ [0x75E73B0]` is the table. Ring allocation, so
+  not shadowed; the flush models skip such tables.
+- **Thread state**: `0x4E31BB0` and the flush-side scratch use the thread's TLS (`gs:[0x58]`, slot index `[0x6E08B2C]`): per-thread record with
+  an initialised flag at `+8`, scratch slot selector at `+0x1294` (and bit 2 of `+0x12D8`); handles `[0x75E75A0 + n * 8]` (allocated at init, probably by the pops in `0x2478440`).
+- **Init and heap objects** (not shadowable: they allocate): `0x2478440` (17 pops for the null/scratch descriptors), heap objects made by
+  `0x1CF3280`, the descriptor memory `0x5CABB00`, the buffer creation `0x6DC20` (pop and device `0x88` for CBVs) and the destructor path
+  `0x4FAFE10` / `0x4FAFEF0` (push).
+- **Not modelled for size**: `0x32520` (6 KB: pipeline lookup `0xB5A5D0` with its map and compile path, the state tracker `0x4DBD6C0`, five inline
+  packet kinds), the graphics root-argument flush `0x32130 (ctx, mask)` (the graphics twin of the compute flush: tables through `0x120`, SRV/UAV
+  `0x160` / `0x170`, constants `0x140`, with the inline header table at `list + 0x144`; the next candidate), and everything that calls
+  `0x32520`: `0x248CE00`, `0x248D000`, `0x248D1B0`, `0x248D350`, `0x248D500`, `0x555E800`. The two direct-dispatch sites inside the 36 KB function
+  `0x4E80070` (and `0x4E3D1AF` in `0x4E3CDD0`) are covered through the wrapper `0x56A20` they call.
