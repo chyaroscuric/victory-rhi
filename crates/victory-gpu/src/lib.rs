@@ -19,6 +19,8 @@
 mod ahead;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
+pub mod alloccensus;
+#[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]
 mod compose;

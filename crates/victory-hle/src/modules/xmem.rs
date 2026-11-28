@@ -34,6 +34,30 @@ use crate::{HleModule, hle_export};
 
 const MIB: usize = 1 << 20;
 
+/// The allocation census (`VICTORY_ALLOC_CENSUS=1`, diagnostics builds): the
+/// calls of `victory_gpu::alloccensus`, and nothing without the feature.
+#[cfg(feature = "diagnostics")]
+use victory_gpu::alloccensus as census;
+#[cfg(not(feature = "diagnostics"))]
+mod census {
+    #[inline(always)]
+    pub fn alloc(_: bool, _: usize, _: usize, _: u64) {}
+    #[inline(always)]
+    pub fn free(_: usize) {}
+    #[inline(always)]
+    pub fn virtual_alloc(_: usize, _: usize, _: bool, _: u32, _: u64, _: u32, _: bool) {}
+    #[inline(always)]
+    pub fn virtual_free(_: usize, _: usize, _: u32) {}
+    #[inline(always)]
+    pub fn physical_alloc(_: u64, _: usize, _: usize) {}
+    #[inline(always)]
+    pub fn physical_free(_: &[usize]) {}
+    #[inline(always)]
+    pub fn view(_: usize, _: usize, _: u64) {}
+    #[inline(always)]
+    pub fn unview(_: usize, _: usize) {}
+}
+
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
 pub(crate) fn on_wine() -> bool {
     static WINE: LazyLock<bool> = LazyLock::new(|| {
@@ -96,6 +120,7 @@ pub extern "system" fn XMemVirtualAlloc(
         materialize_for(base as usize, size, Touch::TitleCall);
     }
     let (lowest, highest) = address_range(flags);
+    let kind_asked = kind;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -195,6 +220,9 @@ pub extern "system" fn XMemVirtualAlloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     note_protection(asked, kind, flags, at as usize, size);
+    if !at.is_null() {
+        census::virtual_alloc(at as usize, size, !base.is_null(), kind_asked, flags, asked, placeholder);
+    }
     at
 }
 
@@ -315,7 +343,9 @@ pub extern "system" fn XMemAlloc(size: usize, attributes: u64) -> *mut c_void {
         hook => {
             // SAFETY: the title's own routine of this type.
             let alloc: AllocRoutine = unsafe { std::mem::transmute(hook) };
-            alloc(size, attributes)
+            let at = alloc(size, attributes);
+            census::alloc(true, at as usize, size, attributes);
+            at
         }
     }
 }
@@ -327,7 +357,9 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
         hook => {
             // SAFETY: the title's own routine of this type.
             let free: FreeRoutine = unsafe { std::mem::transmute(hook) };
-            free(address, attributes)
+            // Before the title's routine: the address may be someone else's after it.
+            census::free(address as usize);
+            free(address, attributes);
         }
     }
 }
@@ -335,13 +367,15 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
-        return XMemVirtualAlloc(
+        let at = XMemVirtualAlloc(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
             GRAPHICS | ADDRESS_32BIT,
             PAGE_READWRITE,
         );
+        census::alloc(false, at as usize, size, attributes);
+        return at;
     }
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
@@ -363,6 +397,7 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        census::alloc(false, user as usize, size, attributes);
         user.cast()
     }
 }
@@ -372,6 +407,7 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     if address.is_null() {
         return;
     }
+    census::free(address as usize);
     // SAFETY: the address came from `XMemAlloc` with these attributes: a
     // whole reservation, or a header-prefixed block.
     unsafe {
@@ -408,6 +444,8 @@ struct Section {
     window: std::sync::OnceLock<usize>,
     /// A bit per page: committed, as far as [`Section::window`] asked.
     committed: Box<[std::sync::atomic::AtomicU64]>,
+    /// What the title asked of the pages (`XMemAllocatePhysicalPages`), for the census.
+    flags: u64,
 }
 
 impl Section {
@@ -729,6 +767,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
         pages: n,
         window: std::sync::OnceLock::new(),
         committed: (0..n.div_ceil(64)).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+        flags,
     });
     let mut table = page_table_mut();
     let first = table.next_page;
@@ -743,6 +782,7 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // Title memory is touched without our locks: a fault there may wait for
     // a mapping call, which takes them.
     drop(table);
+    census::physical_alloc(flags, first, n);
     for index in 0..n {
         // SAFETY: the title passes room for `n` page numbers.
         unsafe { pages.add(index).write(first + index * FRAMES) };
@@ -762,6 +802,7 @@ pub extern "system" fn XMemFreePhysicalPages(n: usize, pages: *const usize) -> B
     }
     // SAFETY: the title passes `n` page numbers.
     let numbers = unsafe { std::slice::from_raw_parts(pages, n) }.to_vec();
+    census::physical_free(&numbers);
     let mut table = page_table_mut();
     // Dropped without the lock: the last page of a section unmaps its window.
     let gone: Vec<Slice> = numbers.iter().filter_map(|number| table.pages.remove(number)).collect();
@@ -1763,6 +1804,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
         match there {
             Some((base, PAGE)) if base == op.at => {
                 if let Some((size, slice)) = physical.views.remove(&op.at) {
+                    census::unview(op.at, size);
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
@@ -1805,6 +1847,7 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                census::view(op.at, PAGE, slice.section.flags);
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -1956,6 +1999,7 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    census::view(base, len, slice.section.flags);
     physical.views.insert(base, (len, slice));
     true
 }
@@ -2108,6 +2152,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };
+        census::unview(at, size);
         shown_mut().forget(at, size, &slice);
         if at < base || at + size > end {
             // Parts of it stay, and are mapped again below.
@@ -2477,6 +2522,7 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     shown_mut().note(base, len, &slice);
     victory_gpu::title_memory_remapped(base, len);
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    census::view(base, len, slice.section.flags);
     physical.views.insert(base, (len, slice));
     if let Some(who) = who {
         count(Soft::Noted, 1);
@@ -2756,6 +2802,7 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
     }
+    census::virtual_free(address as usize, size, kind);
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }
 }
