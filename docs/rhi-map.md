@@ -5,7 +5,7 @@ find engine functions where a hook of the layer could replace a unified-memory (
 does. All addresses are RVAs (relative to the preferred base `0x140000000`). This file holds addresses and
 descriptions only, no code or data of the title.
 
-Status: first and second pass (2026-11-28). Section 6 holds the second pass and corrects the first where they differ.
+Status: three passes (2026-11-28). Sections 6 and 7 hold the second and third, and correct earlier ones where they differ.
 
 ## 1. Why: the layer's costs come from UMA habits
 
@@ -230,3 +230,122 @@ addresses, and vtable slot offsets on calls through the device globals. Scripts 
 
 The free (push) path of the descriptor free list; the fence wait-and-read path; which threads record; the roles of
 the ExecuteIndirect signatures `0x75E75D8` / `0x75E75E0`; frame begin and end.
+
+## 7. Third pass: one layer up, and the open items
+
+### Corrections to the second pass
+
+- **ExecuteIndirect signatures** (made on the stack in `0x2478440`, `0x24794A4`..`0x2479616`): `0x75E75D8` DRAW (stride
+  16), `0x75E75E0` DRAW_INDEXED (stride 20), `0x75E75E8` the Xbox mesh dispatch (argument type `0x69`, stride 12;
+  the layer's `indirect.rs` treats kinds above 2 as mesh), `0x75E75F0` DISPATCH (stride 12).
+- So `0x248CA90` (111 callers) and `0x248CBE0` (4) are **indirect compute dispatches**, not draws, and their flush
+  `0x248C2A0` is the compute-state flush. Draws: `0x248D000`/`0x248D1B0`, indexed draws `0x248D350`/`0x248D500`
+  (through the inline writers `0x32520`/`0x32130`); mesh dispatch `0x248CD20` (one caller, `0x3904A0`; flush
+  `0x248C6B0`). The variants `0x248D1B0`/`0x248D500`/`0x248CBE0`/`0x248CD20` take ring addresses: argument offset =
+  pointer - `[0x75DF140]`, resource `[0x75DF108]`.
+- `[0x75E73B0]` is the CBV/SRV/UAV heap object's `+0x38`, its GPU-minus-CPU field.
+
+### 7.1 Frame structure
+
+- Pass names do not survive in the retail binary; techniques and shaders are registered in the renderer's init
+  `0xCBA630` (about 35 registrations). A pass is a numeric phase: `0x369A50(ctx, id)` sets it in `ctx + 8`
+  (60 sites). Phases in order (ownership partly a guess):
+
+  | Phases | Recorder | What (strings, guesses) |
+  |---|---|---|
+  | 1-61 | `0x15298E0` (1, 2), `0xD3AC70` (21-31), `0x107CBC0` (37), `0xE12EF0` (50-52) | setup, shadows, culling; `0x107CBC0` has "reflectiongbuffer" |
+  | 62-80 | `0x15B4AB0` | the main scene: about 170 pass calls, half of all draw/dispatch wrapper callers |
+  | 88-111 | `0x1258AE0`, `0x2622EB0` under it | "Stochastic Reflections Upscale" |
+  | 112-128 | `0x1304DE0`, `0x25D21F0` | "PlClthAccs" |
+  | 135-178 | `0x4ADB70`, `0x17BD7F0` (20 phases), `0xFDAAE0` | UI / HUD layers (guess: "sc/msg", "COLOR_RED") |
+  | 184-192 | `0x118CB0`, `0x8E8EC0`, `0x11FD60` | post and present tail (guess); `ffxDispatch` not placed yet |
+
+- `0x4DBCE00` (640 callers): begin a render pass / set targets (guess), with pass tables at `[0xA943AC0]`.
+- **Recording threads:** five "Subrender:NN" workers (made by `0x43C38A0`, entry `0x43C4140`, loop `0x43C4370`) pull
+  jobs `{function +8, argument +0x10, value +0x18}` from a 128-entry queue and run each with their own render
+  context (0x47AC0 bytes, made by `0x5861B40`) bound in TLS `+0x12A8` (a second in `+0x1108`); after a job the list is
+  closed through `0x4DA9E70`. The render main thread binds its context at `0x247B296` (in `0x247AF60`). The submit
+  thread only submits.
+- **Frame rotation** `0x2483F40` (through vtable `0xCE0360`, and `0x23CEFE0`): a 4-deep index `[0xA943A0C]` over two
+  context arrays at `[0xA9437A8 + 0x270 / + 0x290]`.
+- **Submit thread** `0x2481E90` (a 96-entry packet queue): ExecuteCommandLists is queue slot `0x118`; device slot
+  `0x280` with an infinite timeout and type 2 is probably the frame-event wait and gives the token `[0x75E0E88]`;
+  queue slot `0x100` with an array of planes is probably the present; afterwards `0x24826A0` (a 4-deep ring at
+  `0x75DF270` / `0x68919E0`, statistics through device `0x288`) and `0xA1C290` (a 16-slot timeline at `0x75DE4B0`).
+
+### 7.2 GPU-driven culling
+
+- The culling programs run as indirect or direct dispatches through `0x248CA90`/`0x248CBE0`/`0x248CE00` and write the
+  arguments the DRAW / DRAW_INDEXED / mesh signatures read. Named pieces: "InstanceCulling" `0x5700770` (from
+  `0x56FDCF0`), "meshlet_culling" `0x5B03CB0`, buffers "Entity batch culled meshlets" / "Entity batch meshlet
+  alloced" in `0x5C3BF70` (structured buffers made by `0x6EBAA0`).
+- **No CPU read of culling results was found** (no Map, no readback). The one D3D readback is the timestamp query
+  heap (`0x2481AA0`).
+- Open: `COcclusion` (`0x5B1B510`) keeps a CPU-side occlusion buffer, and the layer names a compute program
+  "depth_pyramid_cpu_occlusion": a read of the GPU depth pyramid by the CPU is likely; its reader is not traced.
+
+### 7.3 Streaming into textures
+
+- DirectStorage is a file device ("fiDeviceDirectStorage" `0x28C9460`; reads `0x28C8BE0`, `0x28C9CD0`): plain file
+  I/O into title memory.
+- **A streamed texture is placed where it was loaded:** its constructor `0x325090` (derived `0x325060`, caller
+  `0x51E4180`) calls `0x193DE10` with the loaded pages as its memory, and the pre-tiled flag (`[tex + 0x44] & 0x10`)
+  takes `0x193DF59`, which only computes the layout and makes the resource over that memory (device `0x428`): no CPU
+  swizzle, no copy.
+- The CPU swizzle (`0x16F7100`) is only for textures with a linear source: procedural or dynamic ones (`0x979C40`:
+  water, river reflections, "DownloadedTexture"; `0x3441F0` through `0x51FB680`); staging copies `0x4F4210`,
+  `0x5121690`/`0x5121980` go through the ring.
+- **No CPU read of placed texels after creation was found** (mip updates not checked).
+- **Freeing:** texture destructors `0x4FB0460`, `0x34BEB0`. Bit 4 of `[tex + 0x10]` = the texture owns its memory. A
+  placed texture only releases its resource and SRV slot (`0x4FB0580`); its pages belong to the streaming pool,
+  which reuses them. Owned memory goes through `0x1086B0` (nothing if it is in the ring), then `0x2472EF0` /
+  `0xBFAE70`.
+
+### 7.4 The ring
+
+- **Shape:** 32 blocks of 256 KiB = 8 MiB (defaults `[0xA943914]` x `[0xA943910]`), carved in `0x1E86440` (from
+  `0x5C5FF00`) from one `XMemVirtualAlloc` that holds, in order: descriptor memory, a second descriptor area, the
+  ring, `[0x75DF148]`, `[0x75DF150]`.
+- **Globals:** `[0x75DF140]` ring CPU base; `[0x75DF138]` ring GPU base (equal at first); `[0x75DF1B8]` set from
+  `[0x75DF140]` by `0x247AC20` (block count `[0x75DF1C8]`, block size `[0x75DF1CC]`, total `[0x75DF1D0]`, a node table
+  `[0x75DF1C0]` of 0x58-byte nodes); `[0x75DF108]` a buffer resource over the ring and the two regions after it
+  (device `0x428` at `0x1E868AD`); `[0x75DF0E8]` a buffer object (`0x320090`, flags `0x19F`); `[0x75DF120]` a copy of the
+  GPU base. Context init `0x1B4D9F0` copies `[0x75DF108]` and `[0x75DF138]` into `ctx + 0x126B8` / `+ 0x126D0`.
+- **Blocks:** contexts take whole blocks (`0x4E9B480`/`0x5C280` hand them out) and bump-allocate in them
+  (`0x4D9F450`); a block comes back when its fence token has passed (`0x4DAD000` -> `0x4DAD090`, a non-blocking
+  GetCompletedValue, fence slot `0x40`); the blocking wait is probably `0x4FB0AD0`. Fence tokens: top byte the queue,
+  low 56 bits a counter (table at `0x68929D0`). Pointer-in-ring test `0x2472E80`.
+- **What lives in it:**
+  - constants: graphics `0x378C0` (through the thunk `0x4E3D460`, 271 sites) and compute `0x4C100` (6 sites), copied
+    with `0x5F40560`, their CBVs written by `0x4DA8E70`/`0x4E6D0A0`; mostly 16-256 bytes (five sites 2,704 bytes,
+    three about 4 KiB); `0x4D9F510`, `0x4EECCB0` allocate there too;
+  - **per-draw descriptor tables:** the flushes `0x248C2A0`/`0x248C6B0` take count x 32 bytes (`0x2484AA0`) and copy
+    the descriptors there; the root argument is that pointer + `[0x75E73B0]` (only its low 32 bits in the inline
+    pair);
+  - structured / instance data for root SRVs: `0x517A290` (81 callers), address `[0x75DF138] + (CPU - [0x75DF1B8])`,
+    kept in `ctx + 0x126D0`;
+  - indirect argument records (the ring-address draw variants) and texture-copy staging (`0x4F4210`).
+- **Everything that depends on the ring's base or delta:** `0x378C0`, `0x4C100`, `0x4D9F510`, `0x4EECCB0`,
+  `0x4DA8E40`, `0x4E6CDF0`, `0x517A290`, `0x555E570`, `0x555E800`, `0x4F4210`, `0x188430`, `0x2472E80`, `0x2474A90`,
+  `0x248C2A0`, `0x248C6B0`, `0x248CBE0`, `0x248CD20`, `0x248D1B0`, `0x248D500`, `0x248D6D0`, `0x248D780`, `0x32130`,
+  `0x1B4D9F0`, `0x247AC20`, `0x1E86440`, `0x2473090` (reset).
+
+### 7.5 Open items closed
+
+- **Descriptor give-back:** `0x4FB0580` (thunks `0x4FB0570`, `0x108670`): index = (pointer - `[0x75E74E8]`) / stride;
+  the old head's index goes into the slot, and the push advances the tag (+1 << 32). Callers: the buffer destructor
+  `0x4FAFE10` (through `0x4FAFEF0`), `0x4FAFEF0`, `0x1B788D0`.
+- **Fences:** made five times in `0x2478440` (wrapper `0x5A86180`); the ring's blocks are their main users (7.4).
+- **Readback:** only the timestamps (`0x2481AA0`); other CPU reads of GPU data are plain loads, not found yet.
+- **Pre-draw callback** `ctx + 0x122C0`/`C8`: set only by `0x55C11D0` (graphics, `0x4E30830`) and `0x55C11F0` (compute,
+  `0x4FB9B00`) when `[0x9C3B788]`/`[0x9C3B790]` are set, so empty in normal runs; it runs when the dirty bits
+  `0x30000000000` are set. A free per-draw injection point.
+
+### 7.6 Hook ranking after the third pass
+
+| # | Hook | Design | What blocks or confirms it |
+|---|---|---|---|
+| 1 | Descriptor notifications | `0x4ECC830` + the table copies + the ring-resident table copy in the flushes (`0x2484AA0`, callers `0x248C2A0`, `0x32130`); free path `0x4FB0580` | low-medium; reliable |
+| 2 | Ring relocation | replace the ring's mapping in `0x1E86440`; set `[0x75DF140]` to our upload memory's CPU pointer (then `0x247AC20` sets `[0x75DF1B8]`), `[0x75DF138]` to its GPU address, `[0x75DF108]` to its resource, keep `[0x75E73B0]` = `[0x75DF138]` - `[0x75DF1B8]`, and patch `[0x75DF0E8]`, `[0x75DF120]`, `ctx + 0x126B8`/`0x126D0` | confirmed: the title uses CPU pointers and one delta. Blockers: descriptor tables live in the ring (the layer must still see them); the 32-bit inline root arguments (the vtable path stays); the ring's resource also spans `[0x75DF148]`/`[0x75DF150]`, and an upload buffer cannot be a UAV, so the ring must never be written by shaders (flags `0x19F` unchecked) |
+| 3 | Release of streamed pages | after `0x193DE10`'s in-place branch: pointer `[tex + 0x18]`, size from `0xABFAD0` / the init size | confirmed: placed textures have no copy and no CPU re-read was found. Blocker: the streaming pool reuses pages at once, so pages must be committed again on the pool's free / reuse, not at the texture's destructor; mip upgrades unchecked |
+| 4 | Per-pass control | the phase setter `0x369A50` or the pre-draw callback | cheap; for measuring or skipping passes |
