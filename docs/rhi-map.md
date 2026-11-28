@@ -5,7 +5,7 @@ find engine functions where a hook of the layer could replace a unified-memory (
 does. All addresses are RVAs (relative to the preferred base `0x140000000`). This file holds addresses and
 descriptions only, no code or data of the title.
 
-Status: three passes (2026-11-28). Sections 6 and 7 hold the second and third, and correct earlier ones where they differ.
+Status: four passes (2026-11-28). Sections 6, 7 and 8 hold the second, third and fourth, and correct earlier ones where they differ.
 
 ## 1. Why: the layer's costs come from UMA habits
 
@@ -349,3 +349,148 @@ the ExecuteIndirect signatures `0x75E75D8` / `0x75E75E0`; frame begin and end.
 | 2 | Ring relocation | replace the ring's mapping in `0x1E86440`; set `[0x75DF140]` to our upload memory's CPU pointer (then `0x247AC20` sets `[0x75DF1B8]`), `[0x75DF138]` to its GPU address, `[0x75DF108]` to its resource, keep `[0x75E73B0]` = `[0x75DF138]` - `[0x75DF1B8]`, and patch `[0x75DF0E8]`, `[0x75DF120]`, `ctx + 0x126B8`/`0x126D0` | confirmed: the title uses CPU pointers and one delta. Blockers: descriptor tables live in the ring (the layer must still see them); the 32-bit inline root arguments (the vtable path stays); the ring's resource also spans `[0x75DF148]`/`[0x75DF150]`, and an upload buffer cannot be a UAV, so the ring must never be written by shaders (flags `0x19F` unchecked) |
 | 3 | Release of streamed pages | after `0x193DE10`'s in-place branch: pointer `[tex + 0x18]`, size from `0xABFAD0` / the init size | confirmed: placed textures have no copy and no CPU re-read was found. Blocker: the streaming pool reuses pages at once, so pages must be committed again on the pool's free / reuse, not at the texture's destructor; mip upgrades unchecked |
 | 4 | Per-pass control | the phase setter `0x369A50` or the pre-draw callback | cheap; for measuring or skipping passes |
+
+## 8. Fourth pass: the open items
+
+### Corrections to the earlier passes
+
+- `0x4DBCE00` (640 callers) is not a render-pass setup: it is the per-texture subresource state tracker (8.3).
+- The inline (index, 32-bit address) pairs are **descriptor-table** pointers; their fallback is list slot `0x118`
+  (compute) / `0x120` (graphics), not `0x150`.
+- `0x75E75F8` is a fifth ExecuteIndirect signature: the standard DISPATCH_MESH (argument type `0xA`, stride 12).
+  `0x75E75E8` stays the Xbox mesh signature (type `0x69`).
+- `0x555E640` is a direct DispatchMesh (list slot `0x408`), not an inline packet.
+- `0x5B1B510` is a sky and ocean init stage ("Rhythm", "sky_system"), not the CPU occlusion buffer.
+
+### 8.1 Inline command packets
+
+- **Layout:** the put pointer is `[list + 0x18]`; state packets check room against `[list + 0x30]`, draws against
+  `[list + 0x28]`. Each packet is PM4-style: a header dword (bits 16-29 the payload's dword count minus 1, bits 8-15
+  an opcode in the Xbox-private range, top byte `0x40` or `0xC0`), then the payload. State flag bytes: `list +
+  0x140` (a state packet since the last draw), `+ 0x141`, `+ 0x142` (a draw was issued), `+ 0x143`. A draw takes the
+  "light" header when `[0x140] | [0x143]` is 0 and `[0x142]` is set, the "full" header otherwise; writing a draw
+  clears `0x140` and sets `0x142`.
+
+| Packet | Header | Payload | Writer | Fallback slot |
+|---|---|---|---|---|
+| DrawInstanced (20 B) | `0x4003C300` full / `0x4003E600` light | instances, vertices, first vertex, 0 | `0xBFA70` (2 callers) | `0x60` |
+| DrawIndexedInstanced (24 B) | `0x4004C200` full / `0x4004E700` light | instances, first index, indices, base vertex, 0 | `0x248CE00` (17 callers), `0x274750` (18, one instance), `0xBFA70` | `0x68` |
+| Topology (8 B) | `0xC000B600` | one byte from a table by topology (types 6 and 0x13 give 4) | `0x32520` | `0xA0` |
+| Stencil reference (8 B) | `0xC000B800` | the value | `0x32520` | `0xC0` |
+| Index buffer (12 B) | `0x4001B700` \| DXGI format (`0x2A` or `0x39`) | 64-bit GPU address (the size is not sent) | `0x32520` | `0x178` |
+| Vertex buffers | `0x3FFFC600 + (n << 17)` (opcode `0xC6`, count 2n-1) | per slot a qword: address + offset \| stride << 48 (low 16 bits); always from slot 0 | `0x32520` | `0x180` |
+| Pipeline (28 B) | none: a raw copy of the pipeline object's bytes `+0x10`..`+0x2B` | already a packet, built by the runtime inside the pipeline object | `0x32520`, `0x248C2A0`, `0x248C6B0` | `0xC8` |
+
+- The pipeline copy also sets `[0x140] = 1` and `[0x141] = (PSO + 0x20) >> 20 & 1`; `[ctx + 0x32148]` is the pipeline
+  object (`[wrapper + 0x38]`). **The title reads the runtime's pipeline object at `+0x10`..`+0x30` and copies it to
+  `list + 0x544`: the layer's pipeline objects must hold valid bytes there.**
+- `0x32520` inlines only these five kinds. It never inlines viewports, scissors, blend factor, render targets, depth
+  bounds or shading rate, and always sets the root signature (`0x110`) through the vtable; its draw-state flush also
+  calls `0xA8`, `0xB0`, `0xB8`, `0x190`, `0x230`, `0x258`, `0x3F0`, `0x470` directly.
+- **Root arguments** (`0x32130` graphics, `0x248C2A0`/`0x248C6B0` compute): the header comes from a table in the list
+  object, graphics at `list + 0x144 + 4 x index`, compute at `list + 0x344 + 4 x index` (filled by the runtime on
+  SetRootSignature `0x108`/`0x110`, guess); a header below `0x40000000` sets `[0x140]` and is written as it is.
+
+| Root argument | Packet | Fallback |
+|---|---|---|
+| Descriptor table (4 slots) | header, 32-bit address (ring pointer + `[0x75E73B0]`), 8 B | `0x118` compute / `0x120` graphics |
+| Root SRV (64-bit address) | graphics: header + `0x100`, or + `0x500` when the opcode would be below `0xE1` and `[list + 0x548] & 3`; compute: the header; 12 B | `0x158` / `0x160` |
+| Root UAV | as SRV | `0x168` / `0x170` |
+| 32-bit constants | header + (n-1) << 16 (graphics adds `0x100`/`0x200`/`0x300` for n = 2 / 4 / other), then n dwords | `0x138` / `0x140` |
+
+- Indirect draws and dispatches (`0x248D000`, `0x248D350`, `0x248CA90`, `0x248CBE0`, `0x4E33E10`, `0x555E800`,
+  `0x248D1B0`, `0x248D500`) are never inline: ExecuteIndirect (`0x1E8`) with `(signature, 1, [argument + 0x20],
+  offset)`.
+- **A layer bug to fix before the inline path is opened:** `list.rs` puts the root header tables at `0x140`/`0x340`;
+  the title's start at `0x144`/`0x344` (the flag bytes are `0x140`..`0x143`), and the pipeline copy ends at `0x564`,
+  not `0x560`. Harmless while the layer gives the put pointer no room.
+
+### 8.2 Command-list slots the title calls
+
+Through `ctx + 0x12780` (the list at `obj + 0x48`, `[ctx + 0x127C8]`): 73 functions. Names follow the layer's newer
+layout (slots from `0x1D8` on are `+0x10` against `list.rs`'s older offsets).
+
+| Slot | What | Sites |
+|---|---|---|
+| `0x60`, `0x68` | Draw, DrawIndexed | inline fallbacks only (`0xBFA70`, `0x274750`, `0x248CE00`) |
+| `0x78` | CopyBufferRegion | `0x4F4210` (3), `0x2490110` |
+| `0xA0`..`0xC8` | topology, viewport, scissor, blend, stencil, SetPipeline | `0x32520` (`0xC8` also `0x248C2A0`); `0xA0`, `0xC0`, `0xC8` as fallbacks |
+| `0xD0` | ResourceBarrier (legacy) | `0x2490110` (5), `0x24908F0`, `0x2490A20` |
+| `0xE8`, `0xF0` | EndQuery, ResolveQueryData | `0x2482AE0`, `0x2484330` (2) |
+| `0x108`, `0x110` | root signature (compute, graphics) | `0x248C2A0`, `0x32520` |
+| `0x118`..`0x170` | tables, constants, root SRV/UAV | fallbacks only |
+| `0x178`, `0x180`, `0x190` | index and vertex buffers, OMSetRenderTargets | `0x32520`; `0x190` is the only render-target site, never inline |
+| `0x198`, `0x1A0` | clear depth, clear target | `0x50A5EB0` |
+| `0x1E8` | ExecuteIndirect | 8 sites |
+| `0x1F0` | CopyMemory | `0x979650` |
+| `0x230` | depth bounds | `0x32520` |
+| `0x238`, `0x240`, `0x250` | write 32-bit, write 64-bit, wait 64-bit | `0x4ED4670`; `0x2482AE0`, `0x6C6630`; `0x2484AD0` |
+| `0x258` | pixel-shader depth order | `0x32520` |
+| `0x2A8`, `0x2B0` | CopyTextureRegionX, CopyResourceX | `0x4F4210` |
+| `0x328` | driver hint | `0x50A5EB0` |
+| `0x3F0` | shading rate | `0x32520` |
+| `0x3F8`, `0x400` | unknown | `0x575F0`, `0x248C1B0` |
+| `0x408` | DispatchMesh | `0x555E640` |
+| `0x418` | a sync | `0x1560960` |
+| `0x470` | returns a value, unused | `0x32520` |
+| `0x490` | enhanced barriers | `0x320E0` |
+
+No site was found for direct Dispatch (`0x70`), CopyTextureRegion (`0x80`), CopyResource (`0x88`) or Resolve (`0x98`):
+either unused or reached through another path (runtime census). Every dispatch is an indirect DISPATCH (`0x75E75F0`).
+
+### 8.3 Resource states and barriers
+
+- **`0x4DBCE00` is the texture state tracker:** `(ctx, flag byte, texture, range {packed mip/slice, count}, usage id
+  & 0x3F | flags)`. The texture's `word[+0x12]` indexes the table `[0xA943AC0]` of per-texture records: `+0x50 + ctx
+  index x 4` an epoch, `word[+0x80]` the subresource count, `+0x84 + (ctx index x count + subresource) x 8` (state,
+  epoch). `[ctx + 0x12190]` is the context's index, `[ctx + 0x12194]` its epoch. A change goes `0x4DBD6C0` ->
+  `0x4DBDA30` -> `0x4DBE2C0` -> `0x4DBF3C0`.
+- States are tracked per subresource and per context; the title does not place barriers by hand. Usage ids 1..33
+  map through `0x4E3A780` (sync) and `0x4E3A820` (access) to D3D12 enhanced-barrier bits.
+- Buffer barriers are built by `0x95E0` (40 B each at `obj + 0x111A0`), in groups of 16 B at `obj + 0xA0` (`{type 2,
+  count, pointer}`; count at `+0x1B1A0`; at most 0x100 groups and 0x400 buffer barriers) and flushed by `0x320E0`
+  (slot `0x490`). Legacy barriers only in `0x2490110`, `0x24908F0`, `0x2490A20`.
+
+### 8.4 Pipelines and root signatures
+
+- **Graphics:** `0xB5A5D0` looks the pipeline up (key hashed with CityHash64 into a map at `0x75D5B20`; callers
+  include `0x32520`); a miss makes a wrapper (`0x1F76ED0`) and compiles it on a job (vtable `0x2479F10`) or inline in
+  `0x2479760`, which first tries a pipeline cache (`[0x75DDB90]`, `0x2479F40`, ".d3d12PipelineCache"), else fills a
+  0x2B0-byte stream and calls device `0x2B0` on `0x75DF000` (CreatePipelineState from a stream; the result at
+  `wrapper + 0x38`).
+- **Compute:** `0xF9F650`, `0x247FD30`: first `0x2480050` (device `0x218`, from a library), else device `0x1F0` with
+  `[wrapper + 0x118]`; the pipeline at `wrapper + 0x120`.
+- **Root signatures:** the object `0x32520` passes to slot `0x110` is `[wrapper + 8] + 0x80`, made by `0xFA09F0`
+  (device `0x80`) from either `0x55AC630` (a compact per-shader layout expanded to a version 2 description and
+  serialized through `0x5F3FDB0`) or `0x247FC40` (an empty layout, flags `0x80`). The number of layouts is data-driven.
+  Command signatures (device `0x148`): 5, all in `0x2478440`.
+
+### 8.5 CPU reads of GPU data
+
+- Triple-buffered "CpuReadBackShaderResourceBuffer" rings, made by `0x1ADC2C0` through the factory `0x1D40F90` (22
+  callers): cascade-shadow classification (`0x5A8C1F0`), puddle detection (`0x57010F0`), the terrain virtual texture
+  (`0x32860D0`), the visibility buffer (`0x1DFEBA0`), entity coarse voxelization (`0xCBD670`), deferred lighting,
+  imposters, weather particles, lightning strikes and others. The CPU reads each about three frames after the GPU
+  wrote it (guess). **These are the title's GPU-to-CPU reads**: where and when they are read is not traced yet, and
+  they are what the layer must copy back.
+
+### 8.6 Queues
+
+- One queue: a single DIRECT queue (`0x247878A`, at `0x8759FF8`). The five lists made in `0x2478440` (`[0]` direct,
+  `[1..4]` compute-type) all go to it (`0x118` in `0x2481E90` and `0x2482660`). No async compute, no copy queue, no
+  waits between queues. Other queue slots seen: `0x100`, `0x118`, `0xB8`/`0xC0`, `0x278` (`0x2490080`).
+- The per-context lists come from a pool at `[0x75E7360]` (512 entries, `0x2474BE0`/`0x2474C50`) whose origin is not
+  resolved.
+
+### 8.7 Streaming pool
+
+- The streamed texture's constructor `0x325090` (callers `0x51E4180`, `0x325060`) may lower the mip count
+  (`[tex + 0x42]--`) until a size fits, then makes the texture over the loaded pages (`0x193DE10`).
+- No in-place mip rewrite was found: a higher mip is probably a new texture over new pages (guess). The pool's own
+  allocation and release functions were not found.
+
+### 8.8 What only a runtime census can tell
+
+The contents of the root header tables; the meaning of the top byte `0x40` / `0xC0`; real call counts of slots `0x70`,
+`0x80`, `0x88`, `0x98`; the source of the per-context list pool; slots `0x3F8` and `0x400`; when the read-back rings
+are read; how many root-signature layouts exist; when the streaming pool frees and reuses pages.
