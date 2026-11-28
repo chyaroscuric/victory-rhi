@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(windows)]
+pub mod hooks;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod alloccensus;

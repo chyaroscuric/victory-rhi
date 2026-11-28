@@ -1,0 +1,106 @@
+# Replacing the title's renderer backend, one function at a time
+
+The layer emulates the console's D3D12.X and memory at the lowest level, and pays for the title's unified-memory
+habits there (see [rhi-map.md](rhi-map.md), section 1). This plan moves the boundary up step by step: functions of
+the title's backend are replaced by ours, each one on its own, behind its own switch, checked against the
+original before it is trusted. Nothing is rewritten in one go; at every step the game must run as before.
+
+## Principles
+
+1. **One function, one switch.** `VICTORY_HOOK_<NAME>=0|1|check`. `0` leaves the title's code alone, `1` runs ours,
+   `check` runs both where that is possible and logs every difference. A hook becomes a default only after runs
+   with `check` show no difference and runs with `1` show no picture or stability change.
+2. **Byte-checked, build-locked.** Each hook names the bytes it expects at its site (as `render_scale.rs` does);
+   another build, or bytes already changed, leaves the title alone and says so.
+3. **Leaf functions first, then up.** Start where the title's function has a small, clear contract (inputs,
+   outputs, no hidden state), and climb toward the callers only when the leaves below are ours.
+4. **Measure every step.** The same opening benchmark (median and 10th-percentile frame, frames over 1 s, RAM,
+   page faults), the captures compared by eye and by difference, and the frame replay (`docs/replay.md`) for a
+   frame-exact comparison of what reaches the card with and without the hook.
+5. **Notes, not guesses.** What each replaced function does is written in [rhi-map.md](rhi-map.md) before it is
+   replaced, and the hook's doc comment says what was checked.
+
+## Step 0: the hook framework
+
+- **Where:** `crates/victory-gpu/src/hooks/` for the replacements (they need the layer's objects), installed from
+  `apps/victory/src/run.rs` after the image is mapped and before the title runs (where `visual::install` and
+  `render_scale::install` run today).
+- **Kinds of hooks:**
+  - *Replace:* the function's first bytes become an absolute jump (`mov rax, imm64; jmp rax`, 12 bytes) to our
+    `extern "win64"` function. Used where ours does all the function did.
+  - *Wrap:* a small stub made at install time runs ours, then the title's displaced first instructions, then jumps
+    back into the title's function. Needs the displaced instructions to be position-independent; the installer
+    checks this with a table of known instruction bytes for each site (no general disassembler).
+  - *Branch:* one branch inside a function goes to us (for functions where only one path matters).
+- **Calling the layer's own objects from a hook:** the title's device and lists are the layer's objects, so a hook
+  that needs the device calls the layer directly, not through the title's vtable.
+- **Counters:** every hook counts its calls; the counts go into the existing summary lines (every ~5 s).
+- **Check mode:** for functions with a result we can compute ourselves, `check` runs the title's function, runs ours
+  into a scratch place, and compares.
+
+## Step 1: the descriptor flush `0x4ECC830` (first replacement)
+
+- **Contract** (rhi-map 6.1): `(pointer, type)`. Type 0 (CBV/SRV/UAV): write back the descriptor's cache lines
+  (`clwb` over one increment). Otherwise: `CopyDescriptorsSimple(1, pointer + [0x75E7010], pointer, samplers)`
+  through the device.
+- **1a, pass-through:** our function does exactly this (type 0: nothing is needed on a PC, the write is coherent;
+  other types: the layer's own CopyDescriptorsSimple), plus a counter. Proves the framework on a function called
+  thousands of times a frame.
+- **1b, notification:** type 0 also tells the layer's heap sync "the record at this index changed". In `check` mode
+  the heap sync still scans as today and logs every changed record it finds that was **not** notified, which
+  measures what the five table-copy paths (`0x4FD2B50`, `0x4FD2BF0`, `0x4FD2C60`, `0x555EB70`, `0x4E31BB0`) and any
+  other writer still do behind our back.
+- **1c, the table copies:** the same notification from those five paths (wrap hooks), until `check` finds nothing
+  unnotified.
+- **1d, the payoff:** the heap sync trusts the notifications and stops scanning heap pages (19-20 ms a frame of CPU
+  in the opening, 240-300 changed pages and 300,000 slots looked at).
+
+## Step 2: the constant ring
+
+- **Now:** per-draw constants are suballocated from a ring the title carves out of physical pages it maps
+  (`0x1E86440`), then copied in (`0x4D9F450` and callers); the GPU address is the ring's base plus the offset. The
+  layer must copy the ring to the card and, because the ring lies in a 174 MB heap it treats as possibly written by
+  shaders, it waits for the card before many fills: 120-170 ms a frame.
+- **Change:** the ring is carved in host upload memory the card reads directly: the title's CPU pointers point into
+  it, and the GPU base `[0x75DF138]` is the upload buffer's GPU address seen through the layer's address
+  translation. Constant fills then need no copy and no wait.
+- **Needs (from the third pass):** every place that uses the ring's base or its CPU-to-GPU delta, so all move
+  together; the ring's size and how it is reset per frame.
+
+## Step 3: buffer and texture creation
+
+- **Buffers `0x6DC20`:** ours sees size and usage before the title's allocator; GPU-only buffers (no CPU writes
+  after creation) are made as host resources directly, and the title gets a GPU address the layer resolves without
+  a copy of title memory.
+- **Textures `0x193DE10`:** the title swizzles texels on the CPU (XG, `0x16F7100`) or streams them (DirectStorage).
+  First step: hook the swizzle so the layer gets linear texels and uploads them itself, skipping the copy into
+  title memory; then the streamed path.
+- **Release of streamed pages:** once a texture's data is on the card and the title never reads it again on the
+  CPU, its title pages can be given back (`OfferVirtualMemory` / `MEM_RESET` behind a guard that reads the data
+  back from the card if the title ever touches them). Up to ~1.5 GB of RAM in the opening (allocation census).
+
+## Step 4: command recording
+
+- **Now:** the title writes command packets inline at a put pointer; the layer sets that pointer's room to zero, so
+  every inline write becomes a vtable call the layer translates (RECORDING: about 200 ms of CPU a frame over all
+  threads, ~13,000 list calls).
+- **Change:** give the title room again and decode the packets it writes, in batches, instead of one call at a
+  time. A decoder for the inline packet formats the title uses (`0x32520`, `0x32130`, the root-argument pairs of
+  `0x248C2A0`) is the work.
+- Further up: the draw wrappers (`0x248CA90`, `0x248CE00`, `0x248CD20`) and the state flush (`0x248C2A0`,
+  `0x248C6B0`) replaced by ours, recording host D3D12 directly with what the title meant.
+
+## Step 5: passes and frame
+
+With the leaves ours, whole passes can be replaced where a PC way is better than an emulated console way (the
+upscale already is: FSR 4 → a stretch, or DLSS). Candidates come from the third pass's map of the frame.
+
+## Order and what decides it
+
+| Step | Gain | Risk | First |
+|---|---|---|---|
+| 0 framework + 1a pass-through | none by itself; proves the method | low | yes |
+| 1b-1d descriptor notifications | ~20 ms CPU a frame, less heap watching | medium (a missed writer = stale descriptor; `check` finds them) | next |
+| 2 constant ring | the 120-170 ms per-frame wait | medium-high (every user of the base must move) | after the third pass |
+| 3 creation and page release | RAM (~1.5 GB) and copies | medium | in parallel with 2 |
+| 4 inline packets | CPU recording time | high (packet formats) | later |

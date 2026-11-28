@@ -328,6 +328,10 @@ pub fn run(
         image.info().size_of_image as usize,
         victory_hle::console::current() == victory_hle::console::Console::SeriesS,
     );
+    // `VICTORY_HOOK_<NAME>=1|check`: functions of the title's renderer backend replaced by ours (retail build only:
+    // each site checks its bytes).
+    #[cfg(windows)]
+    victory_hle::hooks::install_hooks(image.base(), image.info().size_of_image as usize);
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main
