@@ -2,9 +2,10 @@
 //!
 //! A site lists, by hand, the instructions at the function's start to move (from the disassembly), each one's bytes.
 //! The builder checks that they are what the image holds, that together they are long enough for the jump that
-//! replaces them, and that every one is position-independent by a small whitelist (pushes, `sub/add rsp`, register
-//! moves, loads and stores through registers, `lea` through registers; never rip-relative operands, never relative
-//! jumps or calls). It is not a relocator: an instruction it does not know is refused and the function is left alone.
+//! replaces them, and that every one is a form it knows (`parse`): position-independent ones are copied as they are;
+//! rip-relative operands and relative branches are re-encoded for their new address (`relocate`; the stub lives near
+//! the image, within 2 GiB). It is not a disassembler: an instruction it does not know is refused and the function is
+//! left alone.
 //!
 //! The stub is `[moved instructions][jmp qword ptr [rip+0]; imm64 = the rest of the function]`, so calling the stub
 //! is calling the original. The jump over the function's start is `mov rax, imm64; jmp rax` (12 bytes) to the
@@ -40,58 +41,188 @@ pub struct ShadowSite {
     pub jump: Jump,
 }
 
-/// Is this one instruction safe to run from another address? Accepts only the forms below, with its exact length.
-pub fn check_movable(insn: &[u8]) -> Result<(), String> {
+/// How an instruction depends on where it runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Form {
+    /// Nothing depends on the address: it can run as it is.
+    Plain,
+    /// A rip-relative operand; the 32-bit displacement starts at this byte of the instruction.
+    Rip { disp_at: usize },
+    /// A relative `call`, `jmp` or conditional jump; the displacement (1 or 4 bytes) starts at `disp_at`.
+    Rel { branch: Branch, disp_at: usize, size: usize },
+}
+
+/// Which relative branch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Branch {
+    Call,
+    Jmp,
+    /// A conditional jump with this condition code (0..15).
+    Jcc(u8),
+}
+
+/// Decodes one instruction of the forms the hooks move: pushes and pops, register moves and ALU forms through a
+/// ModRM byte (with or without a rip-relative operand), the accumulator forms, `movzx`/`movsx`, `cmov`, `setcc`,
+/// `bt`, shifts, `inc`/`dec`, and relative branches. It is not a disassembler: anything else, and any length that
+/// does not match the encoding exactly, is refused.
+pub fn parse(insn: &[u8]) -> Result<Form, String> {
     let bad = |why: &str| Err(format!("instruction {insn:02x?}: {why}"));
     let mut i = 0;
-    if insn.get(i).is_some_and(|b| (0x40..=0x4F).contains(b)) {
+    let mut opsize16 = false;
+    let mut rex_w = false;
+    if insn.first() == Some(&0x66) {
+        opsize16 = true;
         i += 1;
     }
+    if insn.get(i).is_some_and(|b| (0x40..=0x4F).contains(b)) {
+        rex_w = insn[i] & 8 != 0;
+        i += 1;
+    }
+    let prefixed = i > 0;
     let Some(&op) = insn.get(i) else {
         return bad("empty");
     };
     i += 1;
-    // push r64 (50..57, with REX 41 for r8..r15)
-    if (0x50..=0x57).contains(&op) {
-        return if i == insn.len() { Ok(()) } else { bad("push with extra bytes") };
+    // The size of a 16/32-bit immediate.
+    let imm_z = if opsize16 { 2 } else { 4 };
+    let done = |i: usize, form: Form| if i == insn.len() { Ok(form) } else { bad("length does not match its encoding") };
+    // Forms without a ModRM byte.
+    match op {
+        0x50..=0x5F | 0x90 => return done(i, Form::Plain),
+        0xB0..=0xB7 => return done(i + 1, Form::Plain),
+        0xB8..=0xBF => return done(i + if rex_w { 8 } else { imm_z }, Form::Plain),
+        0xA8 => return done(i + 1, Form::Plain),
+        0xA9 => return done(i + imm_z, Form::Plain),
+        // accumulator and immediate: add, or, adc, sbb, and, sub, xor, cmp
+        o if o < 0x40 && o & 7 == 4 => return done(i + 1, Form::Plain),
+        o if o < 0x40 && o & 7 == 5 => return done(i + imm_z, Form::Plain),
+        0x70..=0x7F | 0xEB | 0xE8 | 0xE9 if prefixed => return bad("a branch with a prefix"),
+        0x70..=0x7F => return done(i + 1, Form::Rel { branch: Branch::Jcc(op & 15), disp_at: i, size: 1 }),
+        0xEB => return done(i + 1, Form::Rel { branch: Branch::Jmp, disp_at: i, size: 1 }),
+        0xE9 => return done(i + 4, Form::Rel { branch: Branch::Jmp, disp_at: i, size: 4 }),
+        0xE8 => return done(i + 4, Form::Rel { branch: Branch::Call, disp_at: i, size: 4 }),
+        _ => {}
     }
-    // mov r32, imm32
-    if (0xB8..=0xBF).contains(&op) {
-        return if i + 4 == insn.len() { Ok(()) } else { bad("mov imm32 has the wrong length") };
+    // Two-byte opcodes: all of the listed ones have a ModRM byte, `bt` with an immediate has one more byte.
+    let mut two_byte_imm = 0;
+    if op == 0x0F {
+        let Some(&op2) = insn.get(i) else {
+            return bad("truncated");
+        };
+        i += 1;
+        match op2 {
+            0x80..=0x8F if !prefixed => {
+                return done(i + 4, Form::Rel { branch: Branch::Jcc(op2 & 15), disp_at: i, size: 4 });
+            }
+            0xB6 | 0xB7 | 0xBE | 0xBF | 0xAF | 0xA3 | 0xAB | 0xB3 | 0xBB | 0x40..=0x4F | 0x90..=0x9F => {}
+            0xBA => two_byte_imm = 1,
+            _ => return bad("not in the list of movable instructions"),
+        }
     }
-    // ModRM forms: ALU / mov / lea / test, group 1 (83, 81), shifts (C1)
-    let imm = match op {
-        0x01 | 0x03 | 0x09 | 0x0B | 0x21 | 0x23 | 0x29 | 0x2B | 0x31 | 0x33 | 0x39 | 0x3B | 0x85 | 0x89 | 0x8B
-        | 0x8D => 0,
-        0x83 | 0xC1 => 1,
-        0x81 => 4,
+    // One-byte opcodes with a ModRM byte: the immediate's size, or none when the reg field decides (groups).
+    let fixed = match op {
+        0x0F => Some(two_byte_imm),
+        o if o < 0x40 && o & 7 < 4 => Some(0),
+        0x63 | 0x84 | 0x85 | 0x88..=0x8B | 0x8D | 0xD0..=0xD3 => Some(0),
+        0x6B | 0x80 | 0x83 | 0xC0 | 0xC1 => Some(1),
+        0x69 | 0x81 => Some(imm_z),
+        0xF6 | 0xF7 | 0xFE | 0xFF | 0xC6 | 0xC7 => None,
         _ => return bad("not in the list of movable instructions"),
     };
     let Some(&modrm) = insn.get(i) else {
         return bad("no ModRM byte");
     };
     i += 1;
-    let (md, rm) = (modrm >> 6, modrm & 7);
-    if md == 0 && rm == 5 {
-        return bad("rip-relative operand");
-    }
-    if md != 3 && rm == 4 {
-        i += 1; // SIB
-    }
-    i += match md {
-        1 => 1,
-        2 => 4,
-        _ => 0,
+    let (md, reg, rm) = (modrm >> 6, (modrm >> 3) & 7, modrm & 7);
+    let imm = match (fixed, op) {
+        (Some(n), _) => n,
+        (None, 0xF6) => usize::from(reg < 2),
+        (None, 0xF7) => {
+            if reg < 2 {
+                imm_z
+            } else {
+                0
+            }
+        }
+        (None, 0xFE | 0xFF) if reg < 2 => 0,
+        (None, 0xC6) if reg == 0 => 1,
+        (None, 0xC7) if reg == 0 => imm_z,
+        _ => return bad("not in the list of movable instructions"),
     };
-    i += imm;
-    if i == insn.len() { Ok(()) } else { bad("length does not match its encoding") }
+    let mut form = Form::Plain;
+    if md == 0 && rm == 5 {
+        form = Form::Rip { disp_at: i };
+        i += 4;
+    } else {
+        let mut sib_base = 0;
+        if md != 3 && rm == 4 {
+            sib_base = insn.get(i).map_or(0, |s| s & 7);
+            i += 1;
+        }
+        i += match md {
+            0 if sib_base == 5 && rm == 4 => 4,
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+    }
+    done(i + imm, form)
 }
 
-/// The bytes the site moves: checked against the site's expected bytes, each one movable, long enough for the jump.
+/// Is this one instruction safe to run from another address as it is? (No rip-relative operand, no relative branch.)
+pub fn check_movable(insn: &[u8]) -> Result<(), String> {
+    match parse(insn)? {
+        Form::Plain => Ok(()),
+        Form::Rip { .. } => Err(format!("instruction {insn:02x?}: rip-relative operand")),
+        Form::Rel { .. } => Err(format!("instruction {insn:02x?}: relative branch")),
+    }
+}
+
+/// The instruction as it must read when it runs at `to` instead of `from`: a rip-relative displacement is recomputed,
+/// a relative branch becomes the 32-bit form (a conditional jump is then 6 bytes, a short `jmp` 5). A branch whose
+/// target lies in `moved` (the bytes being displaced) is refused, as is a displacement that does not reach.
+pub fn relocate(insn: &[u8], from: usize, to: usize, moved: &std::ops::Range<usize>) -> Result<Vec<u8>, String> {
+    let reach = |d: i128| {
+        i32::try_from(d).map_err(|_| format!("instruction {insn:02x?}: the target is more than 2 GiB from {to:#x}"))
+    };
+    match parse(insn)? {
+        Form::Plain => Ok(insn.to_vec()),
+        Form::Rip { disp_at } => {
+            let old = i32::from_le_bytes(insn[disp_at..disp_at + 4].try_into().unwrap());
+            let target = from as i128 + insn.len() as i128 + i128::from(old);
+            let new = reach(target - (to as i128 + insn.len() as i128))?;
+            let mut v = insn.to_vec();
+            v[disp_at..disp_at + 4].copy_from_slice(&new.to_le_bytes());
+            Ok(v)
+        }
+        Form::Rel { branch, disp_at, size } => {
+            let old = if size == 1 {
+                i128::from(insn[disp_at] as i8)
+            } else {
+                i128::from(i32::from_le_bytes(insn[disp_at..disp_at + 4].try_into().unwrap()))
+            };
+            let target = from as i128 + insn.len() as i128 + old;
+            if target >= moved.start as i128 && target < moved.end as i128 {
+                return Err(format!("instruction {insn:02x?}: its target {target:#x} is inside the moved bytes"));
+            }
+            let mut v = match branch {
+                Branch::Call => vec![0xE8],
+                Branch::Jmp => vec![0xE9],
+                Branch::Jcc(cc) => vec![0x0F, 0x80 | cc],
+            };
+            let end = to as i128 + v.len() as i128 + 4;
+            v.extend_from_slice(&reach(target - end)?.to_le_bytes());
+            Ok(v)
+        }
+    }
+}
+
+/// The bytes the site moves: checked against the site's expected bytes, each one a form the stub can relocate, long
+/// enough for the jump.
 pub fn moved_bytes(s: &ShadowSite) -> Result<Vec<u8>, String> {
     let mut moved = Vec::new();
     for insn in s.insns {
-        check_movable(insn).map_err(|e| format!("{}: {e}", s.site.name))?;
+        parse(insn).map_err(|e| format!("{}: {e}", s.site.name))?;
         moved.extend_from_slice(insn);
     }
     if moved.len() < s.jump.len() {
@@ -143,10 +274,18 @@ pub fn plan(
     island_at: usize,
     wrapper: usize,
 ) -> Result<Plan, String> {
-    let _ = stub_at;
     super::check_bytes(actual, &s.site)?;
     let moved = moved_bytes(s)?;
-    let stub = stub_bytes(&moved, at + moved.len());
+    // The stub holds each moved instruction as it must read at its new place (see `relocate`), then the jump back.
+    let region = at..at + moved.len();
+    let mut relocated = Vec::new();
+    let mut from = at;
+    for insn in s.insns {
+        let at_stub = stub_at + relocated.len();
+        relocated.extend(relocate(insn, from, at_stub, &region).map_err(|e| format!("{}: {e}", s.site.name))?);
+        from += insn.len();
+    }
+    let stub = stub_bytes(&relocated, at + moved.len());
     match s.jump {
         Jump::Abs12 => Ok(Plan { stub, island: None, patch: jump_bytes(wrapper).to_vec() }),
         Jump::Near5 => {
@@ -343,5 +482,152 @@ mod tests {
         // SAFETY: the stub is a complete function in executable memory.
         let f: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(page) };
         assert_eq!(f(7), 107);
+    }
+
+    #[test]
+    fn instruction_forms() {
+        use Branch::*;
+        // rip-relative operands, whatever the opcode
+        assert_eq!(parse(&[0x48, 0x8B, 0x05, 1, 2, 3, 4]), Ok(Form::Rip { disp_at: 3 }));
+        assert_eq!(parse(&[0x4C, 0x8D, 0x05, 1, 2, 3, 4]), Ok(Form::Rip { disp_at: 3 }));
+        assert_eq!(parse(&[0x83, 0x3D, 1, 2, 3, 4, 7]), Ok(Form::Rip { disp_at: 2 }), "an immediate after the displacement");
+        assert_eq!(parse(&[0x0F, 0xB6, 0x05, 1, 2, 3, 4]), Ok(Form::Rip { disp_at: 3 }));
+        // branches
+        assert_eq!(parse(&[0x7E, 0x10]), Ok(Form::Rel { branch: Jcc(0xE), disp_at: 1, size: 1 }));
+        assert_eq!(parse(&[0x0F, 0x86, 1, 2, 3, 4]), Ok(Form::Rel { branch: Jcc(6), disp_at: 2, size: 4 }));
+        assert_eq!(parse(&[0xE8, 1, 2, 3, 4]), Ok(Form::Rel { branch: Call, disp_at: 1, size: 4 }));
+        assert_eq!(parse(&[0xEB, 0x10]), Ok(Form::Rel { branch: Jmp, disp_at: 1, size: 1 }));
+        // plain forms the batch moves: movzx, dec, 16-bit compare, mov imm32 to memory, test, cmov, setcc, bt, shifts
+        for ok in [
+            &[0x0Fu8, 0xB7, 0xC9][..],
+            &[0xFF, 0xC9],
+            &[0xFE, 0xC9],
+            &[0x66, 0x81, 0x79, 0x04, 0xFF, 0xEF],
+            &[0xC7, 0x01, 0, 0, 0x21, 0],
+            &[0x41, 0x0F, 0xB7, 0x40, 0x10],
+            &[0x4D, 0x85, 0xC0],
+            &[0x0F, 0x44, 0xC1],
+            &[0x41, 0x0F, 0x95, 0xC3],
+            &[0x0F, 0xBA, 0xE0, 0x13],
+            &[0x48, 0xB8, 1, 2, 3, 4, 5, 6, 7, 8],
+            &[0x3C, 0x03],
+            &[0xF6, 0x41, 0x01, 0x08],
+            &[0x5E],
+            &[0x48, 0x89, 0x44, 0xC8, 0xF8],
+            &[0x8B, 0x04, 0x25, 1, 2, 3, 4], // SIB with no base: an absolute displacement, not rip
+        ] {
+            assert_eq!(parse(ok), Ok(Form::Plain), "{ok:02x?}");
+        }
+        // refused: indirect call, push [mem], not in the list, wrong lengths, a prefixed branch
+        for bad in [
+            &[0xFF, 0x15, 1, 2, 3, 4][..],
+            &[0xFF, 0x30],
+            &[0x66, 0x7E, 0x10],
+            &[0x0F, 0x05],
+            &[0xC3],
+            &[0x66, 0x81, 0x79, 0x04, 0xFF, 0xEF, 0, 0],
+            &[0x0F, 0xBA, 0xE0],
+            &[0xF7, 0xC1, 1, 2],
+        ] {
+            assert!(parse(bad).is_err(), "{bad:02x?}");
+        }
+    }
+
+    #[test]
+    fn relocation_recomputes_displacements_and_branches() {
+        let none = 0..0;
+        // mov rax, [rip + 0x100] at 0x1000 (target 0x1107) moved to 0x9000: the displacement becomes 0x1107 - 0x9007.
+        let mov = [0x48u8, 0x8B, 0x05, 0x00, 0x01, 0x00, 0x00];
+        let r = relocate(&mov, 0x1000, 0x9000, &none).unwrap();
+        assert_eq!(&r[..3], &mov[..3]);
+        assert_eq!(i32::from_le_bytes(r[3..7].try_into().unwrap()), 0x1107 - 0x9007);
+        // a short conditional jump becomes the 6-byte form with the same target
+        let je = [0x74u8, 0x10]; // at 0x1003: target 0x1015
+        let r = relocate(&je, 0x1003, 0x9007, &none).unwrap();
+        assert_eq!(&r[..2], &[0x0F, 0x84]);
+        assert_eq!(0x9007 + 6 + i64::from(i32::from_le_bytes(r[2..6].try_into().unwrap())), 0x1015);
+        // short jmp -> E9; call keeps its length; a backward target works
+        let r = relocate(&[0xEB, 0xF0], 0x1000, 0x9000, &none).unwrap();
+        assert_eq!(r[0], 0xE9);
+        assert_eq!(0x9000 + 5 + i64::from(i32::from_le_bytes(r[1..5].try_into().unwrap())), 0x1002 - 0x10);
+        let r = relocate(&[0xE8, 0x37, 0, 0, 0], 0x4fd2944, 0x9000, &none).unwrap();
+        assert_eq!((r[0], r.len()), (0xE8, 5));
+        assert_eq!(0x9000 + 5 + i64::from(i32::from_le_bytes(r[1..5].try_into().unwrap())), 0x4fd2944 + 5 + 0x37);
+        // plain instructions are untouched
+        assert_eq!(relocate(&[0x56], 1, 2, &none).unwrap(), vec![0x56]);
+        // a branch into the displaced bytes, and a target out of reach, are refused
+        assert!(relocate(&[0x74, 0x01], 0x1000, 0x9000, &(0x1000..0x1008)).unwrap_err().contains("inside the moved"));
+        assert!(relocate(&[0x74, 0x01], 0x1000, 0x9000, &(0x1000..0x1002)).is_ok());
+        assert!(relocate(&mov, 0x1000, 0x1_0000_0000, &none).unwrap_err().contains("2 GiB"));
+    }
+
+    #[test]
+    fn a_relocated_stub_runs_on_a_real_page() {
+        let Some(page) = take(0, 0x400) else { return };
+        // The "function": at page + 0x200:  mov rax, [rip + data]; <rest: add rax, 1; ret>. Its first instruction is
+        // rip-relative, so the stub (at page) must re-encode it.
+        let (orig, data) = (page + 0x200, page + 0x300);
+        // SAFETY: our own executable page, large enough for all the writes below.
+        unsafe { (data as *mut u64).write(0x1000) };
+        let disp = (data as i64 - (orig as i64 + 7)) as i32;
+        let mut code = vec![0x48u8, 0x8B, 0x05];
+        code.extend_from_slice(&disp.to_le_bytes());
+        code.extend_from_slice(&[0x48, 0x83, 0xC0, 0x01, 0xC3]);
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), orig as *mut u8, code.len()) };
+        let reloc = relocate(&code[..7], orig, page, &(orig..orig + 7)).unwrap();
+        let stub = stub_bytes(&reloc, orig + 7);
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), page as *mut u8, stub.len()) };
+        let f: extern "win64" fn() -> u64 = unsafe { std::mem::transmute(page) };
+        assert_eq!(f(), 0x1001);
+
+        // A conditional jump out of the moved bytes: test rcx, rcx; je +8 (to the "return 2" arm).
+        let (orig, _) = (page + 0x100, 0);
+        let body: [u8; 21] = [
+            0x48, 0x85, 0xC9, // test rcx, rcx
+            0x74, 0x08, // je +8 -> offset 13
+            0x48, 0xC7, 0xC0, 1, 0, 0, 0, // mov rax, 1
+            0xC3, // ret
+            0x48, 0xC7, 0xC0, 2, 0, 0, 0, // mov rax, 2
+            0xC3,
+        ];
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(body.as_ptr(), orig as *mut u8, body.len()) };
+        let mut reloc = relocate(&body[..3], orig, page + 0x40, &(orig..orig + 5)).unwrap();
+        let at = page + 0x40 + reloc.len();
+        reloc.extend(relocate(&body[3..5], orig + 3, at, &(orig..orig + 5)).unwrap());
+        let stub = stub_bytes(&reloc, orig + 5);
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(stub.as_ptr(), (page + 0x40) as *mut u8, stub.len()) };
+        let g: extern "win64" fn(u64) -> u64 = unsafe { std::mem::transmute(page + 0x40) };
+        assert_eq!((g(0), g(9)), (2, 1));
+    }
+
+    #[test]
+    fn the_plan_relocates_the_moved_instructions() {
+        // test cl, cl; jle +0x10; dec cl: the start of a small table lookup. Placed at 0x1000, stub at 0x9000.
+        const E: &[u8] = &[0x84, 0xC9, 0x7E, 0x10, 0xFE, 0xC9, 0x48, 0x8D, 0x15, 1, 2, 3, 4, 0x0F, 0xB6, 0xC1];
+        let s = ShadowSite {
+            site: Site { name: "F", rva: 0, expected: E },
+            insns: &[&[0x84, 0xC9], &[0x7E, 0x10], &[0xFE, 0xC9]],
+            jump: Jump::Near5,
+        };
+        let p = plan(&s, E, 0x1000, 0x9000, 0x9100, 0xAABB).unwrap();
+        // test (2) + jle rel32 (6) + dec (2) + jump back (14)
+        assert_eq!(p.stub.len(), 2 + 6 + 2 + 14);
+        assert_eq!(&p.stub[..2], &E[..2]);
+        assert_eq!(&p.stub[2..4], &[0x0F, 0x8E]);
+        let rel = i32::from_le_bytes(p.stub[4..8].try_into().unwrap());
+        assert_eq!(0x9002 + 6 + i64::from(rel), 0x1004 + 0x10, "the jump still goes to the original target");
+        assert_eq!(&p.stub[8..10], &E[4..6]);
+        assert_eq!(&p.stub[p.stub.len() - 8..], &(0x1006u64).to_le_bytes());
+        // a rip-relative first instruction needs the stub within reach
+        const R: &[u8] = &[0x48, 0x8B, 0x05, 0, 0, 0, 0, 0xC3, 0xCC, 0xCC, 0xCC, 0xCC];
+        const RI: &[u8] = &[0x48, 0x8B, 0x05, 0, 0, 0, 0];
+        let r = ShadowSite { site: Site { name: "R", rva: 0, expected: R }, insns: &[RI], jump: Jump::Near5 };
+        assert!(plan(&r, R, 0x1000, 0x9000, 0x9100, 0xAABB).is_ok());
+        let far = plan(&r, R, 0x1000, 0x2_0000_0000, 0x9100, 0xAABB);
+        assert!(far.err().is_some_and(|e| e.contains("2 GiB")));
     }
 }

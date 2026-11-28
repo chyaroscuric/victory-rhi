@@ -9,9 +9,11 @@
 //! of a replaced function become `mov rax, imm64; jmp rax`. The installer runs before any title code does.
 
 pub mod batch;
+pub mod batch2;
 pub mod calllog;
 pub mod descriptor_flush;
 pub mod shadow;
+pub mod snap;
 pub mod tramp;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -161,6 +163,7 @@ pub fn install_hooks(base: usize, size: usize) {
     crate::census::init(base, size);
     descriptor_flush::install(base, size);
     batch::install(base, size);
+    batch2::install(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is).
@@ -179,6 +182,9 @@ pub(crate) fn log_summary() {
     }
     if let Some(line) = batch::summary() {
         tracing::info!("shadow, since the start: {line}");
+    }
+    if let Some(line) = batch2::summary() {
+        tracing::info!("shadow (batch 2), since the start: {line}");
     }
 }
 
