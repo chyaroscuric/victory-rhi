@@ -341,7 +341,7 @@ static PHASE_SET: Shadow = Shadow::new(
 /// 0x18]`, or with no view the null SRV for the dimension in `packed` (bit 15: 4, else bits 12-13). With the layer's
 /// flag set it is `CopyDescriptorsSimple(1, dest, source, 0)` (compared as a device call); with the flag clear 32 bytes
 /// are copied (snapshot of the destination).
-static TABLE_COPY_SRV: Shadow = Shadow::new(
+pub(super) static TABLE_COPY_SRV: Shadow = Shadow::new(
     "TABLE_COPY_SRV",
     ShadowSite {
         site: Site {
@@ -358,7 +358,7 @@ static TABLE_COPY_SRV: Shadow = Shadow::new(
 );
 /// `0x4FD2BF0 (heap base, packed index, view)`: the same copy for the raw table: destination `base + ((packed >> 16) &
 /// 0x3FF) * [0x75E7000]`, source `[view + 0x38]`, or with no view the null descriptor `[0x75E7598]`.
-static TABLE_COPY_RAW: Shadow = Shadow::new(
+pub(super) static TABLE_COPY_RAW: Shadow = Shadow::new(
     "TABLE_COPY_RAW",
     ShadowSite {
         site: Site {
@@ -374,7 +374,7 @@ static TABLE_COPY_RAW: Shadow = Shadow::new(
     },
 );
 /// `0x4FD2C60 (context, packed index*, view)`: as `TABLE_COPY_SRV` with the null UAVs (`0x75E7570`).
-static TABLE_COPY_UAV: Shadow = Shadow::new(
+pub(super) static TABLE_COPY_UAV: Shadow = Shadow::new(
     "TABLE_COPY_UAV",
     ShadowSite {
         site: Site {
@@ -392,7 +392,7 @@ static TABLE_COPY_UAV: Shadow = Shadow::new(
 /// `0x555EB70 (texture view object, ...)`: when `[obj + 8]` is zero, copies the null SRV of the texture's dimension
 /// (`[0x75E7540 + byte[obj + 0x3E] * 8]`) to the view's handle `[[obj + 0x28] + 0x18]` (the same device call or 32-byte
 /// copy as above) and then flushes it (`0x4ECC830`, type 0); otherwise it tail-calls the texture view chooser (skipped).
-static NULL_DESC_COPY: Shadow = Shadow::new(
+pub(super) static NULL_DESC_COPY: Shadow = Shadow::new(
     "NULL_DESC_COPY",
     ShadowSite {
         site: Site {

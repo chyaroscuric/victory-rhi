@@ -34,6 +34,11 @@ const COPY_SLOT: usize = 0xC0;
 pub static COUNTERS: Counters = Counters::new("DESCRIPTOR_FLUSH");
 static BASE: AtomicUsize = AtomicUsize::new(0);
 
+/// Sets the image base for a caller that installs the replacement itself (layer 1).
+pub(super) fn set_base(base: usize) {
+    BASE.store(base, Relaxed);
+}
+
 pub(super) fn all() -> [&'static Counters; 1] {
     [&COUNTERS]
 }

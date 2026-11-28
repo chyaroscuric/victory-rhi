@@ -13,6 +13,7 @@ pub mod batch2;
 pub mod batch3;
 pub mod calllog;
 pub mod descriptor_flush;
+pub mod layer_descriptors;
 pub mod shadow;
 pub mod snap;
 pub mod tramp;
@@ -162,7 +163,10 @@ pub fn install(base: usize, size: usize, site: &Site, target: usize, kind: Kind)
 pub fn install_hooks(base: usize, size: usize) {
     #[cfg(feature = "diagnostics")]
     crate::census::init(base, size);
-    descriptor_flush::install(base, size);
+    layer_descriptors::install(base, size);
+    if !layer_descriptors::installed() {
+        descriptor_flush::install(base, size);
+    }
     batch::install(base, size);
     batch2::install(base, size);
     batch3::install(base, size);
@@ -181,6 +185,9 @@ pub(crate) fn log_summary() {
     }
     if !parts.is_empty() {
         tracing::info!("hooks, since the start: {}", parts.join("; "));
+    }
+    if let Some(line) = layer_descriptors::summary() {
+        tracing::info!("{line}");
     }
     if let Some(line) = batch::summary() {
         tracing::info!("shadow, since the start: {line}");

@@ -219,7 +219,7 @@ const P4: &[&[u8]] = &[&[0x41, 0x56], &[0x56], &[0x57], &[0x53]];
 /// for formats under 8 bits, from the table `0x4D9F3C0` reads; the raw flag when the stride is 0 and the format is `0x27`) at the remapped address;
 /// then bit `slot & 3` of the dirty mask `[L - 0x12760]` (ctx `+0x20`) is set. Writes: the two qwords and the device
 /// call, nothing else. Shadow-safe: the device call only records the view in the handle's slot.
-static PLACED_BUF_SRV: Shadow = site!(
+pub(super) static PLACED_BUF_SRV: Shadow = site!(
     "PLACED_BUF_SRV",
     0x4D9_DCE0,
     &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00],
@@ -227,7 +227,7 @@ static PLACED_BUF_SRV: Shadow = site!(
 );
 /// `0x4E32500`: `PLACED_BUF_SRV` for the compute list object (`ctx + 0x12300`): the pointer table at `[L - 0x122C0]`
 /// (ctx `+0x40`) and the dirty mask `[L - 0x122E0]` (ctx `+0x20`).
-static PLACED_BUF_SRV_C: Shadow = site!(
+pub(super) static PLACED_BUF_SRV_C: Shadow = site!(
     "PLACED_BUF_SRV_C",
     0x4E3_2500,
     &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA0, 0x00],
@@ -239,7 +239,7 @@ static PLACED_BUF_SRV_C: Shadow = site!(
 /// `CopyDescriptorsSimple(1, dest, scratch, 0)` with the device flag set (else 32 bytes). A thread's first use
 /// (`byte [[tls + [0x6E08B2C] * 8] + 8] == 0`) first initialises the thread (`0x55DB994`): skipped. Writes the 32-byte
 /// destination only when the flag is clear.
-static SCRATCH_SRV_COPY: Shadow = site!(
+pub(super) static SCRATCH_SRV_COPY: Shadow = site!(
     "SCRATCH_SRV_COPY",
     0x4E3_1BB0,
     &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00, 0x48, 0x89, 0xD7, 0x8B],
@@ -251,7 +251,7 @@ static SCRATCH_SRV_COPY: Shadow = site!(
 /// (the device's `CreateConstantBufferView` with `{address, (size + 15) & ~15}` with the flag set; the 16 bytes
 /// `{address + (1 << 52), 0x2403C00000000 | (size + 15) >> 4}` with it clear); bit `0x1000 << (slot & 3)` is set in
 /// `[L - 0x12760]` (ctx `+0x20`) and `[L + idx * 8 - 0xD240]` gets `rec`. Per-context writes only, no ring bump.
-static CBV_RECORD: Shadow = site!(
+pub(super) static CBV_RECORD: Shadow = site!(
     "CBV_RECORD",
     0x4DA_8E70,
     &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x0F, 0xB7, 0xFA, 0x89, 0xD6, 0x48, 0x8B],
@@ -259,7 +259,7 @@ static CBV_RECORD: Shadow = site!(
 );
 /// `0x4E6D0A0`: `CBV_RECORD` for the compute list object: `rec = L + idx * 64 - 0xAEC0`, dirty mask `[L - 0x122E0]`,
 /// pointer table `[L + idx * 8 - 0xCDC0]`.
-static CBV_RECORD_C: Shadow = site!(
+pub(super) static CBV_RECORD_C: Shadow = site!(
     "CBV_RECORD_C",
     0x4E6_D0A0,
     &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x0F, 0xB7, 0xFA, 0x89, 0xD6, 0x48, 0x8B],

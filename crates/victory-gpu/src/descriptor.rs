@@ -12,6 +12,8 @@ use crate::resource::{Memory, PAGEABLE_IIDS};
 
 #[cfg(windows)]
 pub(crate) mod host;
+#[cfg(windows)]
+pub(crate) mod notify;
 
 thread_local! {
     /// Set while this thread runs the pass over textures picked by index
@@ -117,7 +119,10 @@ pub(crate) struct Heap {
     /// Changed pages of a placed shader-visible heap. Some titles copy
     /// descriptor records into it as bytes, without a descriptor API call.
     #[cfg(windows)]
-    written: Option<crate::watch::Tracked>,
+    written: std::sync::OnceLock<crate::watch::Tracked>,
+    /// Layer 1 (`VICTORY_LAYER_DESCRIPTORS`): the records the title's writers told us they wrote.
+    #[cfg(windows)]
+    notes: Option<&'static notify::Notes>,
 }
 
 pub(crate) fn heap<'a>(this: This) -> &'a Heap {
@@ -204,6 +209,9 @@ fn mirror(handle: u64) {
     let Some(index) = heap.index(handle) else {
         return;
     };
+    if notify::checking() {
+        notify::device_wrote(handle as usize);
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -213,6 +221,38 @@ fn mirror(handle: u64) {
                 host.mirror(index, handle, false);
             }
         }
+    }
+}
+
+/// Layer 1: the main heap of the title is made of the descriptor part (regions A and B, `ab_bytes` from its start) and
+/// the constant ring after it. The descriptor part is told by the writers (with `1`: not write-watched); the ring part
+/// carries constants as well as tables, and stays write-watched in both modes. Called when the init of the title returns.
+#[cfg(windows)]
+pub(crate) fn split_main_heap(start: u64, ab_bytes: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    for &(from, end, at) in heaps.iter() {
+        if !(from..end).contains(&start) {
+            continue;
+        }
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        let (Some(notes), Some(step)) = (heap.notes, increment(heap.desc.kind)) else {
+            continue;
+        };
+        let ab = ab_bytes.min(end - from);
+        let records = (ab / u64::from(step)) as usize;
+        notes.hook.split(records);
+        notes.dev.split(records);
+        if notify::on() {
+            let ring = (from + ab, end);
+            if ring.0 < ring.1
+                && let Some(t) = crate::watch::track(ring.0 as usize, (ring.1 - ring.0) as usize, true)
+            {
+                let _ = heap.written.set(t);
+            }
+            notify::UNWATCHED_PAGES.fetch_add(ab / 4096, std::sync::atomic::Ordering::Relaxed);
+        }
+        eprintln!("VIctory: layer 1: the main heap has {records} descriptor records ({ab:#x} bytes); the ring after it stays write-watched");
     }
 }
 
@@ -443,11 +483,13 @@ pub(crate) fn sync_heaps() {
     for &(start, end, at) in heaps.iter() {
         // SAFETY: registered heaps are live (removed when dropped).
         let heap = unsafe { &*(at as *const Heap) };
-        let (Some(Some(host)), Some(written), Some(step)) =
-            (heap.host.get(), &heap.written, increment(heap.desc.kind))
-        else {
+        let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) else {
             continue;
         };
+        // The watch's pages, or (layer 1) the writers' notifications, or both (check).
+        if heap.written.get().is_none() && heap.notes.is_none() {
+            continue;
+        }
         let step = u64::from(step);
         // Capped host heaps have no counterparts for the title slots reserved
         // for per-draw tables; raw writes there must not be mirrored.
@@ -472,7 +514,19 @@ pub(crate) fn sync_heaps() {
         // Those of the changed pages, made together at the end.
         let mut make: Vec<u32> = Vec::new();
         let began = std::time::Instant::now();
-        let taken = written.take(start as usize, end as usize);
+        // Notifications first: a write the watch flags after this take has its notification in this round or the
+        // next (check judges with both).
+        let hook_now: Vec<u32> = heap.notes.map(|n| n.hook.take()).unwrap_or_default();
+        let dev_now: Vec<u32> =
+            if notify::checking() { heap.notes.map(|n| n.dev.take()).unwrap_or_default() } else { Vec::new() };
+        // The watch's pages (all of the heap; with the layer on, the ring part alone), and with the layer on the
+        // descriptor part's records from the writers.
+        let mut taken = heap.written.get().map(|w| w.take(start as usize, end as usize)).unwrap_or_default();
+        if notify::on() {
+            notify::took(hook_now.len());
+            taken.extend(notify::page_ranges(&hook_now, start as usize, step as usize, 4096));
+        }
+        let mut all_changed: Vec<u32> = Vec::new();
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
         for (range_from, range_end) in taken {
@@ -492,6 +546,7 @@ pub(crate) fn sync_heaps() {
         let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
         crate::land::each_view(true, found.len(), &|n| {
             let mut out = SyncPart::default();
+            let checking = notify::checking();
             let mut page_bytes: Vec<u8> = Vec::new();
             let mut changed: Vec<u32> = Vec::new();
             let mut bits: Vec<u64> = Vec::new();
@@ -544,6 +599,9 @@ pub(crate) fn sync_heaps() {
                     unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
                     records
                 };
+                if checking {
+                    out.seen.extend_from_slice(&changed);
+                }
                 for &index in &changed {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
@@ -603,11 +661,20 @@ pub(crate) fn sync_heaps() {
             mirrored += part.make.len() as u64;
             wait.append(&mut part.wait);
             make.append(&mut part.make);
+            all_changed.append(&mut part.seen);
             for (kind, n) in kinds.iter_mut().zip(part.kinds) {
                 *kind += n;
             }
         }
         spent[1] += since(began);
+        if notify::checking()
+            && let Some(notes) = heap.notes
+        {
+            all_changed.sort_unstable();
+            all_changed.dedup();
+            let name = if samplers { "samplers" } else { "views" };
+            notify::check_round(notes, &hook_now, &dev_now, &all_changed, start as usize, step as usize, name);
+        }
         let began = std::time::Instant::now();
         crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
             for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
@@ -681,6 +748,8 @@ struct SyncPart {
     kinds: [u64; 5],
     /// Pages read in place not all there ([`SYNC_SHORT`]).
     short: u64,
+    /// (check) every record found changed.
+    seen: Vec<u32>,
 }
 
 /// Pages [`sync_heaps`] gives a thread at a time.
@@ -762,6 +831,7 @@ pub(crate) fn sync_line(frames: f64) {
             sync_jobs().0
         );
     }
+    notify::line(frames, micros as f64 / 1000.0 / frames);
     if pages == 0 {
         return;
     }
@@ -899,6 +969,9 @@ impl Drop for Heap {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
+        if self.notes.is_some() {
+            notify::unregister(self.start as usize);
+        }
     }
 }
 
@@ -1769,15 +1842,28 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
-            .then(|| crate::watch::track(start as usize, size as usize, true))
-            .flatten(),
+        written: {
+            let written = std::sync::OnceLock::new();
+            if placed && visible && !notify::on() {
+                if let Some(t) = crate::watch::track(start as usize, size as usize, true) {
+                    let _ = written.set(t);
+                }
+            }
+            written
+        },
+        #[cfg(windows)]
+        notes: (placed && visible && notify::active()).then(|| {
+            notify::Notes::leak(start as usize, increment(desc.kind).unwrap_or(32) as usize, desc.count as usize)
+        }),
     });
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.push((start, start + size, at));
+        if let Some(notes) = heap.notes {
+            notify::register(start as usize, (start + size) as usize, notes);
+        }
     }
     #[cfg(not(windows))]
     let _ = visible;

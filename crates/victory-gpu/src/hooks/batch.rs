@@ -64,7 +64,7 @@ const WRAP_PROLOGUE: &[&[u8]] =
 /// `0x90`), then the flush `(handle, 0)`. Shadow-safe: the device call only records the view in the handle's slot,
 /// the flush writes cache lines back; nothing is allocated and no title state changes. The first 14 bytes are
 /// straight-line (no branch goes into them).
-static SRV: Shadow = Shadow::new(
+pub(super) static SRV: Shadow = Shadow::new(
     "SRV_CREATE",
     site!(
         "SRV_CREATE",
@@ -77,7 +77,7 @@ static SRV: Shadow = Shadow::new(
 
 /// `0x4ECC800 (resource description 56 bytes, view description 64 bytes, handle)`: device slot `0x230` (a view of
 /// memory the title placed), then the flush `(handle, 0)`. Shadow-safe as `SRV_CREATE`.
-static PLACED_SRV: Shadow = Shadow::new(
+pub(super) static PLACED_SRV: Shadow = Shadow::new(
     "PLACED_SRV_CREATE",
     site!(
         "PLACED_SRV_CREATE",
@@ -91,7 +91,7 @@ static PLACED_SRV: Shadow = Shadow::new(
 /// `0x16475F0 (resource, UAV description, handle)`: device slot `0x98` with no counter resource, then the flush
 /// `(handle, 0)`. Shadow-safe as `SRV_CREATE`. Only 11 bytes can move (the next instruction is rip-relative), so the
 /// start is overwritten by a 5-byte jump to an island.
-static UAV: Shadow = Shadow::new(
+pub(super) static UAV: Shadow = Shadow::new(
     "UAV_CREATE",
     site!(
         "UAV_CREATE",
@@ -104,7 +104,7 @@ static UAV: Shadow = Shadow::new(
 
 /// `0x12B9800 (console sampler description 108 bytes, handle)`: device slot `0x1E8`, then the flush `(handle, 1)`
 /// (the sampler copy). Shadow-safe as `SRV_CREATE`; 11 movable bytes, 5-byte jump.
-static SAMPLER: Shadow = Shadow::new(
+pub(super) static SAMPLER: Shadow = Shadow::new(
     "SAMPLER_CREATE",
     site!(
         "SAMPLER_CREATE",
@@ -119,7 +119,7 @@ static SAMPLER: Shadow = Shadow::new(
 /// any other type is `device->CopyDescriptorsSimple(1, pointer + [0x75E7010], pointer, 1)` (slot `0xC0`). Shadow-safe:
 /// it is the function the title already calls for every descriptor. The movable start is 9 bytes (a conditional jump
 /// follows): 5-byte jump.
-static FLUSH: Shadow = Shadow::new(
+pub(super) static FLUSH: Shadow = Shadow::new(
     "DESCRIPTOR_FLUSH",
     ShadowSite {
         site: Site { name: "DESCRIPTOR_FLUSH", rva: descriptor_flush::SITE.rva, expected: descriptor_flush::SITE.expected },
@@ -133,7 +133,7 @@ static FLUSH: Shadow = Shadow::new(
 /// list (`0xCC2A60`) and is stored in the object's `+0x20`; then device slot `0xA0` with a description of 6 words
 /// built from the texture and the title's description. Shadow-safe because ours does not pop the free list: it takes
 /// the handle the original stored (read after the original returns) as an input, and checks everything else.
-static RTV: Shadow = Shadow::new(
+pub(super) static RTV: Shadow = Shadow::new(
     "RTV_CREATE",
     site!(
         "RTV_CREATE",
@@ -147,7 +147,7 @@ static RTV: Shadow = Shadow::new(
 /// `0x14A6940 (texture view object, DSV description)`: as `RTV_CREATE` with the depth description (format, dimension,
 /// flags = `[desc+0x10]` + 2 x (`[desc+0x11]` for the stencil formats `0x76` and `0x14`), union), device slot `0xA8`.
 /// Shadow-safe on the same terms (the handle is the original's).
-static DSV: Shadow = Shadow::new(
+pub(super) static DSV: Shadow = Shadow::new(
     "DSV_CREATE",
     site!(
         "DSV_CREATE",

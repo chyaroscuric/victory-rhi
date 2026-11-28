@@ -120,3 +120,95 @@ upscale already is: FSR 4 → a stretch, or DLSS). Candidates come from the thir
 | 2 constant ring | the 120-170 ms per-frame wait | medium-high (every user of the base must move) | after the third pass |
 | 3 creation and page release | RAM (~1.5 GB) and copies | medium | in parallel with 2 |
 | 4 inline packets | CPU recording time | high (packet formats) | later |
+
+## Layer 1: descriptors
+
+First whole-layer replacement (rhi-map 6.1, 8, 10, 11.1, 12.1). Switch `VICTORY_LAYER_DESCRIPTORS=0|1|check`
+(default 0: nothing changes). Code: `hooks/layer_descriptors.rs` (sites, free lists, writers),
+`descriptor/notify.rs` (notification maps, check), `descriptor.rs` `sync_heaps` (the consumer).
+
+### What the layer does today, and what changes
+
+Today the heap sync (`descriptor::sync_heaps`) learns that the title changed descriptor records by write-watching
+the placed shader-visible heaps (the main CBV/SRV/UAV heap, which spans A, B and the constant ring, and the visible
+samplers): `Heap::written` is a `watch::Tracked`; a round takes the changed pages, reads each page's records
+(in place or through the kernel), compares each 32-byte record with the one last seen (`host::Copied`), and for
+the changed ones sorts them (a draw's own table: left to the draw; buffer views and placed textures: wait a few
+frames; no view in a slot that shows none: nothing) and mirrors the rest (`HostHeap::mirror`). Writes through the
+layer's own device methods are mirrored at once (`descriptor::mirror`) and are also seen again by the watch. RTV and
+DSV heaps are not shader-visible, are not watched, and only ever change through device calls.
+
+With the layer on, **the writers say what they wrote**: every function of the title that writes a record calls
+`notify::written(addr, len)` after the write. It sets one bit per record in the map of the heap the address lies in
+(one summary bit per 64 records, set after the data bit; lock-free, any thread). The sync takes the map (summary
+words, then the data words they name) instead of the watch's pages, merges the records by 4 KiB page into byte
+ranges, and everything after that is unchanged (read, compare with last seen, sort, mirror). The compare keeps the
+sync correct for a record notified twice or for a bit set for an unchanged record. With `1` the heap is not
+write-watched at all (`written` is `None`): no page protection, no faults, no page scan.
+
+### Sites
+
+Installed together, from `hooks::install_hooks` before the title runs. Every site's bytes are checked and every
+wrapped site is planned (stub, island) first; if anything fails, nothing is patched and one line says why; if
+patching fails midway the patched sites are put back.
+
+Replaced whole (the title's code does not run), same encoding as the title: free lists, main pop `0x55AC240`
+(stub `0x6DE60` jumps to it), push `0x4FB0580` (thunks `0x4FB0570`, `0x108670`); RTV `0x2474350` / `0x47C960`; DSV
+`0x24743C0` / `0x56C2F20`. Head = index | tag << 32, a free slot's first dword is the next index, `0xFFFFFFFF` ends,
+a pop keeps the tag (compare and swap), a push writes the old head's index into the slot and advances the tag, an
+empty pop stores 0; any thread. The main push notifies the slot's first dword (the sync makes a freed slot's host
+view null, as it did when the watch saw the page). Also replaced: the flush `0x4ECC830` (the earlier replacement
+plus the notification), and the four creation wrappers that are one device call and a flush (`0x164EE0` slot
+`0x90`, `0x4ECC800` slot `0x230`, `0x16475F0` slot `0x98` with no counter, `0x12B9800` slot `0x1E8` then flush
+type 1), calling the same slot of the same device object as the title.
+
+Wrapped (the title's function runs through its trampoline, our wrapper then notifies what it wrote; each was
+shadow-checked over hundreds of millions of calls, and re-modelling their bodies would only add risk): RTV and DSV
+creation `0xCC2960`, `0x14A6940` (they pop through the replaced free lists), the placed buffer SRVs `0x4D9DCE0`,
+`0x4E32500` (handle `[L + idx*32 + 0x1FA20 + 0x18]`), the CBV records `0x4DA8E70`, `0x4E6D0A0` (handle `[rec +
+0x38]`), the scratch SRV copy `0x4E31BB0` (destination in the owner's table), the table copies `0x4FD2B50`,
+`0x4FD2BF0`, `0x4FD2C60`, `0x555EB70` (destination `table + index * increment`), and the ring-table fills
+`0x4D9EFC0`, `0x4EEC8D0` (their only callers are the two flushes; the description's three counts of packed dwords
+name the records, `((packed >> 16) & 0x3FF) * 32` into the ring block; they copy with ymm and call no device).
+
+Not replaced in this step: ring allocation (`0x2484AA0`, `0x4D9F3E0` and the rest of rhi-map 11.2), the init and
+shutdown blocks (`0x2478440`, `0x248B570`), heap object creation. Writers outside the list are not notified:
+`0x4D9F200`, `0x4D9F510`, `0x4EECB40`, `0x4EECCB0` (ring copy plus a view, which go through device methods and are
+mirrored by them), `0x2490080`, `0x2481CA0`, `0x2478440`. With `1` those records are still mirrored by the device
+call; `check` counts them as "device-only".
+
+The descriptor bytes stay in title memory as they are, `[device + 0x18]` stays non-zero, and a handle is still a
+CPU pointer.
+
+### Check mode
+
+`check` installs the same hooks, keeps the write watch and the old sync, and takes the notification maps too. The
+mirroring is the old path's alone. Each round the records the watch's compare finds changed are held for one
+round, then judged against the notifications of that round and the one before (a write can be seen by the watch
+before its notification arrives): notified; or written by one of the layer's own device methods (marked in a
+second map by `descriptor::mirror`), which the layer mirrors itself; or neither, an escaped writer. The first 24
+escaped records are printed (address, heap, offset, record index), all are counted.
+
+### Counters (frame line, `layer 1, descriptors ...`)
+
+Notifications per frame (and those outside the watched heaps: RTV/DSV, sampler staging), records synced from
+notifications, heap pages no longer write-watched (gauge), and in check mode per frame the changes notified,
+device-only and unnotified, plus totals since the start. The `hooks` summary adds pops, empty pops, pushes and
+calls of wrapped writers.
+
+### Run
+
+`VICTORY_LAYER_DESCRIPTORS=1` (replace, no watching), `VICTORY_LAYER_DESCRIPTORS=check` (measure what escapes).
+Leave `VICTORY_HOOK_DESCRIPTOR_FLUSH` and the shadow switches off with it (their sites are taken). Unchanged knobs
+still apply (`VICTORY_HEAP_SYNC*`, `VICTORY_SYNC_IN_PLACE`). The step is done when `check` shows no unnotified
+changes over the opening and a world run; then `1` is compared with `0` on the benchmark and the frame replay.
+
+### First check run (opening) and what it led to
+
+The first `check` run: 58,751 notifications a frame, 13,738 unnotified changes a frame (5.8 million since the start),
+all printed samples at the lowest records because the list was sorted. Reading: the free-list build `0x555E340` and
+the init `0x2478440` write thousands of records once (327,000 in the first rounds) with no hooked writer, and
+something writes 5 records a frame from the start. Added: `0x2478440` is wrapped, and when it returns regions A and B
+of the main heap are told written once; check samples are now spread over each round's escaped records with their 32
+bytes, the frame line has the escaped records by first dword (layer view, zero, small number, other) and by 4096-record
+bucket, the notifications outside the watched heaps by writer, and the first outside addresses are printed once per MiB.
