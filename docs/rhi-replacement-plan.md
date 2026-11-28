@@ -37,6 +37,15 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
 - **Counters:** every hook counts its calls; the counts go into the existing summary lines (every ~5 s).
 - **Check mode:** for functions with a result we can compute ourselves, `check` runs the title's function, runs ours
   into a scratch place, and compares.
+- **Shadow mode (built):** the title's function always runs, through a trampoline (its first instructions, listed by
+  hand per site and checked against a whitelist of position-independent forms, copied to an executable stub that
+  jumps back into the rest). A wrapper with the function's signature calls it with a thread-local log of device calls
+  open (the layer's device methods for views, samplers and descriptor copies append what they were called with, then
+  work as always), runs our model on the same inputs into a second log, and compares; a mismatch is printed (first 8
+  per function, `VICTORY_SHADOW_LOG=<n>`), then counted. `VICTORY_HOOK_<NAME>=check` per function,
+  `VICTORY_HOOK_SHADOW_ALL=1` for the whole batch (`hooks/batch.rs`); the summary has a `shadow, since the start:` line
+  with calls, matches, mismatches and skipped cases per function. Functions that pop free lists or write shared state
+  are shadowed by taking their result (the handle) as an input.
 
 ## Step 1: the descriptor flush `0x4ECC830` (first replacement)
 

@@ -2,11 +2,17 @@
 //! (`docs/rhi-replacement-plan.md`).
 //!
 //! `VICTORY_HOOK_<NAME>` is `0` (default: the title's code is left alone), `1` (ours runs) or `check` (ours runs,
-//! with extra counting; the comparison against the title's function is to come). A site names the bytes expected at
+//! with extra counting). The functions of the first batch (`batch.rs`) have a shadow mode instead: `check` runs the
+//! title's function and ours and compares them (`shadow.rs`); `VICTORY_HOOK_SHADOW_ALL=1` turns it on for all of
+//! them. A site names the bytes expected at
 //! its address; another build, or bytes already changed, leaves the function alone and says so. The first 12 bytes
 //! of a replaced function become `mov rax, imm64; jmp rax`. The installer runs before any title code does.
 
+pub mod batch;
+pub mod calllog;
 pub mod descriptor_flush;
+pub mod shadow;
+pub mod tramp;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
@@ -152,6 +158,7 @@ pub fn install(base: usize, size: usize, site: &Site, target: usize, kind: Kind)
 /// Installs every hook whose switch is on. Called once, before the title runs.
 pub fn install_hooks(base: usize, size: usize) {
     descriptor_flush::install(base, size);
+    batch::install(base, size);
 }
 
 /// The summary line of the hooks that are installed (one INFO line; nothing when none is).
@@ -167,6 +174,9 @@ pub(crate) fn log_summary() {
     }
     if !parts.is_empty() {
         tracing::info!("hooks, since the start: {}", parts.join("; "));
+    }
+    if let Some(line) = batch::summary() {
+        tracing::info!("shadow, since the start: {line}");
     }
 }
 

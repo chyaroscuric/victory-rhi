@@ -40,24 +40,24 @@ pub(super) fn all() -> [&'static Counters; 1] {
 
 /// Extra figures for the summary: the two kinds of call, and (check) types the original never passes.
 pub(super) fn describe(c: &Counters) -> String {
-    let mut s = format!(" ({} type 0, {} copies", c.extra[0].load(Relaxed), c.extra[1].load(Relaxed));
-    if c.check.load(Relaxed) {
-        s.push_str(&format!(", check: {} with a type above 1", c.extra[2].load(Relaxed)));
-    }
-    s.push(')');
-    s
+    format!(
+        " ({} type 0, {} copies, {} with a type above 1)",
+        c.extra[0].load(Relaxed),
+        c.extra[1].load(Relaxed),
+        c.extra[2].load(Relaxed)
+    )
 }
 
 pub(super) fn install(base: usize, size: usize) {
-    let mode = Mode::of("DESCRIPTOR_FLUSH");
-    if mode == Mode::Off {
+    // `check` is the shadow wrapper's (`batch.rs`): the title's function runs and ours is compared.
+    if Mode::of("DESCRIPTOR_FLUSH") != Mode::On {
         return;
     }
     BASE.store(base, Relaxed);
-    COUNTERS.check.store(mode == Mode::Check, Relaxed);
     if install_site(base, size, &SITE, descriptor_flush as *const () as usize, Kind::Replace).is_ok() {
         COUNTERS.installed.store(true, Relaxed);
-        eprintln!("VIctory: VICTORY_HOOK_DESCRIPTOR_FLUSH={}", if mode == Mode::Check { "check" } else { "1" });
+        super::shadow::FLUSH_VISIBLE.store(true, Relaxed);
+        eprintln!("VIctory: VICTORY_HOOK_DESCRIPTOR_FLUSH=1");
     }
 }
 
@@ -67,12 +67,16 @@ type CopySimple = unsafe extern "win64" fn(device: usize, count: u32, dest: usiz
 /// The replacement. `ty == 0`: a CBV/SRV/UAV descriptor (nothing to write back on a PC); otherwise the sampler copy.
 pub extern "win64" fn descriptor_flush(ptr: usize, ty: u32) {
     COUNTERS.calls.fetch_add(1, Relaxed);
+    // A shadowed function of the title that is running calls this: the flush shows in its log.
+    if super::calllog::active() {
+        super::calllog::push(super::calllog::Call::new(super::calllog::FLUSH, [u64::from(ty), 0, 0, 0], ptr as u64, None));
+    }
     if ty == 0 {
         COUNTERS.extra[0].fetch_add(1, Relaxed);
         return;
     }
     COUNTERS.extra[1].fetch_add(1, Relaxed);
-    if ty > 1 && COUNTERS.check.load(Relaxed) {
+    if ty > 1 {
         COUNTERS.extra[2].fetch_add(1, Relaxed);
     }
     let base = BASE.load(Relaxed);

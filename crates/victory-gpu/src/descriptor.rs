@@ -986,6 +986,12 @@ pub(crate) extern "system" fn create_rtv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_RTV, [resource as u64, 0, 0, 0], handle, desc.cast(), 24);
+    write_target_view(resource, desc, handle);
+}
+
+/// What `create_rtv` and `create_dsv` do to the handle's slot.
+fn write_target_view(resource: This, desc: *const [u32; 6], handle: u64) {
     if handle == 0 {
         return;
     }
@@ -1008,7 +1014,9 @@ pub(crate) extern "system" fn create_dsv(
     desc: *const [u32; 6],
     handle: u64,
 ) {
-    create_rtv(this, resource, desc, handle);
+    let _ = this;
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_DSV, [resource as u64, 0, 0, 0], handle, desc.cast(), 24);
+    write_target_view(resource, desc, handle);
     if handle != 0 {
         // SAFETY: just written by `create_rtv`.
         unsafe { (handle as *mut u32).write_unaligned(DSV_TAG) };
@@ -1546,6 +1554,7 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_CBV, [0; 4], handle, desc.cast(), 16);
     if let Some([lo, hi, size, _]) = words(desc) {
         let address = u64::from(lo) | u64::from(hi) << 32;
         record(handle, View::Constant(address, size));
@@ -1559,6 +1568,7 @@ pub(crate) extern "system" fn create_srv(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_SRV, [resource as u64, 0, 0, 0], handle, desc.cast(), 40);
     record(handle, View::Shader(resource as usize, words(desc)));
 }
 
@@ -1570,6 +1580,7 @@ pub(crate) extern "system" fn create_uav(
     desc: *const [u32; 10],
     handle: u64,
 ) {
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_UAV, [resource as u64, counter as u64, 0, 0], handle, desc.cast(), 40);
     let view = View::Unordered(resource as usize, counter as usize, words(desc));
     record(handle, view);
 }
@@ -1583,6 +1594,7 @@ pub(crate) extern "system" fn create_placed_srv(
     desc: *const [u32; 16],
     handle: u64,
 ) {
+    crate::hooks::calllog::note2(crate::hooks::calllog::PLACED_SRV, [0; 3], handle, resource.cast(), 56, desc.cast(), 64);
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
     }
@@ -1601,6 +1613,7 @@ pub(crate) extern "system" fn create_placed_uav(
 
 /// Device method.
 pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_SAMPLER, [0; 4], handle, desc.cast(), 52);
     if let Some(desc) = words(desc) {
         record(handle, View::Sampler(desc));
     }
@@ -1608,6 +1621,7 @@ pub(crate) extern "system" fn create_sampler(_: This, desc: *const [u32; 13], ha
 
 /// Device method 0x1e8.
 pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
+    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_SAMPLER_X, [0; 4], handle, desc.cast(), 108);
     if let Some(desc) = words(desc) {
         record(handle, View::ConsoleSampler(desc));
     }
@@ -1615,6 +1629,7 @@ pub(crate) extern "system" fn create_sampler_x(_: This, desc: *const [u32; 27], 
 
 /// Device method: `count` descriptors of `kind` from `src` to `dst`.
 pub(crate) extern "system" fn copy_simple(_: This, count: u32, dst: u64, src: u64, kind: u32) {
+    crate::hooks::calllog::note(crate::hooks::calllog::COPY_SIMPLE, [u64::from(count), dst, src, u64::from(kind)], 0, std::ptr::null(), 0);
     let Some(step) = increment(kind).map(u64::from) else {
         return;
     };
