@@ -132,3 +132,19 @@ stay at their small levels.
 What decides each step: the benchmark from the save past the opening, with the measures plan 1 lists (frame time
 median and 10th percentile, frames over 1 s, card memory and texture room, title textures without a host copy,
 private and resident RAM, page faults), and captures for the picture.
+
+## Tried and dropped (2026-11-28)
+
+- **The title's memory pool budgets** (table at RVA `0x6186250`: two rows, Series S then X, a total and nine pool
+  sizes; Series S 1,162 / 0 / 1,277 / 0 / 194 / 258 / 568 / 4,722 / 391 MiB). Pools 0 to 5 that are not empty are
+  committed up front (2 MiB pages: commit charge at once, RAM only as the title touches them); 6 to 8 are only
+  recorded. A byte-checked patch scaled them (`VICTORY_POOL_BUDGET_MB`): at 4,096 MiB the title stopped after 31 s,
+  at 6,144 MiB after 10 s, both on its own break (`int3` at `0x22106E0`, called from its out-of-memory path at
+  `0x2219650`). The pools hold what the title loads with no room to spare; and since they take RAM only where
+  touched, they were not the RAM it was after. The patch is kept outside the branch.
+- **Ray-tracing heaps:** none found that only ray tracing uses. The BVH builder object is made unconditionally;
+  the Series S/X sizes found near it (1.08 GiB, 3.88 GiB and others) are streaming-pressure limits compared with
+  use, not allocations.
+- **Change 5 (textures by distance):** the title already streams by distance and maps the levels it wants, and
+  the texture queue uploads what draws use, with levels on demand following the title's mapping. Dropped.
+- **Half-size textures** (plan 1, fix 4): more textures fit, but no gain; see plan 1.
