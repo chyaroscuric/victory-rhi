@@ -624,3 +624,206 @@ full barrier arrays, a thread's first scratch use, and lists with room for inlin
   `0x160` / `0x170`, constants `0x140`, with the inline header table at `list + 0x144`; the next candidate), and everything that calls
   `0x32520`: `0x248CE00`, `0x248D000`, `0x248D1B0`, `0x248D350`, `0x248D500`, `0x555E800`. The two direct-dispatch sites inside the 36 KB function
   `0x4E80070` (and `0x4E3D1AF` in `0x4E3CDD0`) are covered through the wrapper `0x56A20` they call.
+
+## 11. Fifth pass: the layers as wholes
+
+What each subsystem holds, who touches it, and what a replacement of the whole subsystem must keep. "(G)" marks
+guesses.
+
+### 11.1 Descriptors
+
+- **Heap object**, filled by `0x1CF3280(obj, type, memory or 0, count, flags)`; `0x5EB2760` then points `+0` at
+  itself and copies `+0x20`/`+0x28` into `+8`/`+0x10`. Fields: `+0` self (the free-list code reads the stride as
+  `[[obj] + 0x30]`), `+8`/`+0x10` a bump cursor and its end (`0x156C220(obj, &out, count, align)`, an atomic
+  compare-and-swap bump), `+0x18` the ID3D12DescriptorHeap, `+0x20` CPU start, `+0x28` end, `+0x30` stride, `+0x38`
+  GPU minus CPU (`0xBADADD0000000000` when not shader-visible), `+0x40` a byte "owns its memory".
+- **Five heaps**, all made in `0x2478440`: the main CBV/SRV/UAV heap `0x75E7378` (through `0x5CABB00`), visible
+  samplers `0x75E73C0` (0x80), staging samplers `0x75E7408` (0x80), RTV `0x75E7450` (0x1000), DSV `0x75E7498` (0x800);
+  the last four through `0x5A54700(obj, type, count, flags)`.
+- **The ring lies inside the main heap.** `0x5C5FF00` (from `0x2478E22`) sizes three regions: A = (`[0xA94393C]` +
+  `[0xA943940]`) x increment, B = `[0xA943944]` x increment, the ring C = `[0xA943914]` blocks (0x20) x `[0xA943910]`
+  bytes (0x40000); `0x1E86440` reserves once and maps, in order, A at `[0x75DF188]`, B, the ring (`[0x75DF138]` /
+  `[0x75DF140]`), `[0x75DF148]`, `[0x75DF150]`; `[0x75DF190]` = A + B, `[0x75DF168]` = C. The main heap is made over
+  `[0x75DF188]` with size `[0x75DF190]` + `[0x75DF168]`: it spans A, B and the ring. A ring pointer + `[0x75E73B0]` is
+  therefore a shader-visible address, used for descriptor tables, root CBVs and root SRVs (and cut to 32 bits in the
+  inline pairs). The ring holds descriptor tables and ordinary constants side by side: **a PC replacement must keep
+  them apart**.
+- **Free lists** (a pop keeps the tag, a push advances it by `1 << 32`; a free slot's first dword is the next index;
+  the last holds `0xFFFFFFFF`; an empty pop returns 0):
+
+  | Pool | Built by | Globals (object, base, head) | Pop | Push |
+  |---|---|---|---|---|
+  | main (CBV/SRV/UAV) | `0x555E340(count)`, over `0x156C220` on the main heap (from its start) | `0x75E74E0`, `0x75E74E8`, `0x75E74F0` | `0x55AC240` (stub `0x6DE60`), 28 sites | `0x4FB0580` (thunks `0x4FB0570`, `0x108670`) |
+  | RTV | `0x1F76FB0` | `0x75E7510`, `0x75E7518`, `0x75E7520` | `0x2474350` (thunk `0xCC2A60`) | `0x47C960` (thunk `0x47C950`) |
+  | DSV | `0x1F77040` | `0x75E7528`, `0x75E7530`, `0x75E7538` | `0x24743C0` (thunk `0x14A6A30`) | `0x56C2F20` (thunk `0x56C2F10`) |
+  | sampler (staging heap) | `0x1F76F20` | `0x75E74F8`, `0x75E7500`, `0x75E7508` | none found (unused, G) | |
+
+  The RTV and DSV pushes correct section 10.3 (leaf functions without unwind data, missed by earlier scans).
+  Main-push callers: `0x4FAFE10` (from `0x24846D0`, `0x248B570`, `0x4FAFDB0`); `0x4FAFEF0` (from the texture
+  destructor `0x34BEB0`, `0x6B9A20`, `0xF7D260`, `0xF7D4B0`, `0x15E6B40`, `0x2473330`, `0x2473690`, `0x4FAFE50`,
+  `0x5454CA0`, `0x5A8C840`; it skips the push when `[[view + 8] + 0xE] & 4`); `0x1B788D0` (from `0x6EB740`, `0x6EBBF0`,
+  `0x1647220`, `0x1647630`, `0x1B78860`, `0x2473240`, `0x2473690`, `0x5B54B90`, `0x5C4D6A0`). `0x2473690` looks like a
+  bulk teardown (G); `0x248B570` is the device's shutdown.
+- **The 28 pops** all keep the handle at `[view + 0x18]`: 17 in `0x2478440` (null SRVs and UAVs, seven scratch/CBV
+  slots, filling `0x75E7540`..`0x75E7598` and `0x75E75A0`..); UAV views `0x6EB900`, `0x1647460`, `0x5B54C30`,
+  `0x5C4D730`; SRV views `0x15E6C70`, `0x4EC5A70`, `0x4EC5BB0`, `0x5BDB950`, `0x501F530`, `0x56AC000`; a CBV in
+  `0x6DC20`.
+- **Writers by device slot:** `0x88` `0x6DC20`, `0x2478440`, `0x4D9F510`, `0x4DA8E70`, `0x4E6D0A0`, `0x4EECCB0`;
+  `0x90` `0x164EE0`; `0x98` `0x16475F0`; `0xA0` `0xCC2960`; `0xA8` `0x14A6940`, `0x2481CA0` (x2); `0xC0` `0x4ECC830`,
+  `0x4FD2B50`, `0x4FD2BF0`, `0x4FD2C60`, `0x555EB70`, `0x4E31BB0`, `0x2490080`; `0x230` `0x4D9DCE0`, `0x4D9F200`,
+  `0x4E31BB0`, `0x4E32500`, `0x4ECC800`, `0x4EECB40`.
+- **Addresses computed without the free list:** samplers (`0x12B96B0`: start + index x stride over the staging heap,
+  then `0x12B9800` makes it and `0x4ECC830(ptr, 1)` copies it to the visible heap); four shader indices of null SRVs
+  in `0x2478440` (stored at `0x75DE4A0`..`AC`, no reader found). The title never turns a handle into a bindless index
+  at run time: everything goes through tables (ring pointer + `[0x75E73B0]`). Root-table setters `0x4FA8620`,
+  `0x4FA9380` store `[0x75E73B0] + [table + 0x10]` into `ctx + i x 8 + 0x32160` (and `+ 0x31CE0`) and set the dirty
+  bits `0x1011 << i` in `ctx + 0x20`.
+- **Contract:** a handle is a CPU pointer = start + index x stride, the stride `[0x75E7000]` (32). Table copies move
+  count x 32 bytes with plain vector loads and stores, so **the memory a handle points at must hold the descriptor
+  bytes the title copies**: a replacement keeps 32-byte records there (for example {kind, resource, description}) and
+  decodes them when a table is bound. `[0x75E73B0]` = ring GPU base - ring CPU base, equal to `[0x75DF138]` -
+  `[0x75DF1B8]`. `[0x75E7010]` is the staging-to-visible sampler distance. Pops and pushes are lock-free (compare and
+  swap) and may run on any thread.
+- **Replace together:** `0x555E340`, `0x55AC240` (+ `0x6DE60`), `0x4FB0580` (+ thunks), `0x2474350`, `0x24743C0`,
+  `0x47C960`, `0x56C2F20`, `0x1F76F20`, `0x1F76FB0`, `0x1F77040`, `0x1CF3280`, `0x5CABB00`, `0x156C220`, and the init
+  and teardown blocks of `0x2478440` and `0x248B570`; the 28 pop sites only if the handle form changes; the writers
+  and copies above if the records change form.
+
+### 11.2 The ring
+
+- **Shared state:** a node table `[0x75DF1C0]` of `[0x75DF1C8]` nodes of 0x58 bytes, a circular list built by
+  `0x247AC20` (sentinel `0x75DF1D8`): `+0`/`+8` links, `+0x10` the block's CPU address, `+0x18` the fence token (-1
+  fresh, -2 in use), `+0x20` a reference count, `+0x24` a generation, `+0x30`/`+0x38` the retire link, `+0x40` the
+  owner context, `+0x48` a chain of `{next, list object, serial}` (0x18 bytes, written at the block's end). A global
+  spin lock at `0x75DF198` (`0x4B40` takes it, `0x4D9DAB0` releases it).
+- **Hand-out** `0x5C280(ctx)` (also from `0x50B8970`): walks from the head to the first node whose fence passed (-1,
+  or `0x4DAD000(token)`: the token's top byte is the queue, read through the table `0x68929D0` or `0x2474880`), keeps
+  a reserve of two (G), unlinks it, sets owner and generation. `0x4E9B480` wraps it and then waits on the old tail's
+  chain (`0x4E9B530`, the previous lists' serial, G).
+- **Slow path** `0x49B0(ctx, &size, &offset)` (from `0x4D9F450`, `0x517A480`): a shared word X = `[ctx + 0x12198]`
+  (a pointer to a word shared between contexts): byte 0 A, byte 1 B, byte 2 C, bits `0xC000000` pressure flags, bit 25
+  blocked, bits 28-31 a parked thread's class (G). A block is taken when A > B (B += 1 with `lock add 0x100`); when A <=
+  B it calls `0x2474F70` (-> `0x1A85220`, a GPU wait, G) and retries; credits `[0x9C3D7EC]` are decremented by compare
+  and swap (and `0x10001` added). It parks through `0x37A50` (ORs (thread class + 1) << 28 into X and waits on a
+  per-class event at `0x75DEFC0`, through `0x2A1BE0`); with no node free it yields and retries (`0x92ECA0(1)`, G).
+- **Pressure:** `0x4E88F60` is true when B > `[0x6CEE310]` / 2 (else a pool check `0x4E88FA0`, not traced).
+  `0x4430`/`0x6B10(ctx, slot, node, flag)` replace `[ctx + slot x 8 + 0xE800]`, drop the old node (`0x4DA9F50`), and
+  under pressure spin on `0x37A50` until `X & 0xE000000 == 0x2000000` (who sets it: not found), then close the list
+  (`0x56CB0` -> `0x56F60`). `0x56CB0` and `0x4E88F60` each have the same 440 recorder callers: a "close the list under
+  pressure" check per pass (G). `0x56F60` drops the context's five node references (`[ctx + 0x126B0]`, `+0x47A00`..`18`)
+  and calls `0x57130`, `0x57300`, `0x570C0`.
+- **References:** `0x4DA9F50(ctx, pointer)` finds the pointer's node ((pointer - `[0x75DF1B8]`) / `[0x75DF1CC]`) and
+  `0x4DA9F80` decrements `+0x20`; at zero the owner is cleared and the node goes on the context's retire list
+  `[ctx + 0x12200]` (count `[ctx + 0x12208]`). 21 callers: `0x4430`, `0x6B10`, `0x7270`, `0x31190`, `0x4C8A0`, `0x56F60`,
+  `0x10E0B0`, `0x399BE0`, `0x4F4210`, `0x2472E80`, `0x4DA9EC0`, `0x4DA9FC0`, `0x4F80240`, `0x517A220`, `0x517A290`,
+  `0x5233050`, `0x555DEA0`, `0x555DF10`, `0x555E5C0`, `0x5574D60`. `0x4D9F420(pointer)` increments.
+- **Per context:** the bump-down cursor `0x4D9D990`/`0x4D9D9A0` (`[L + 0x90]` cursor, `[L + 0x98]` room, `[L + 0x88]`
+  node, L = ctx + 0x12780; the compute twin `0x4E32440` on ctx + 0x12300), the retire list, `[ctx + 0x12198]`.
+  Allocators `0x4D9F3E0` (graphics: from `0x378C0`/`0x4E3D460`, `0x4F4210`, `0x248D6D0`, `0x4D9F200`, `0x4D9F510`,
+  `0x4E51A90`, `0x555E570`) and `0x4E32420` (compute: `0x4C100`, `0x248D780`, `0x4E32330`, `0x4EECB40`, `0x4EECCB0`,
+  `0x4E32440`, others); `0x517A290` has 70 callers, `0x4E3D460` (the thunk to `0x378C0`) 199.
+- **Command lists:** `0x188430(L)` makes a list lazily: 0x18 bytes from the ring (`0x4D9F400`) chained on the node's
+  `+0x48`, an allocator slot from the array `[0x75DF220]` (0x30-byte entries; count and head `[0x75DF228]`), a list from
+  the cache `[0x75E7360]` keyed by allocator (`0x2474BE0`; `0x2474C50` makes one when empty: the census's
+  CreateCommandListX); `[L + 8]` allocator, `[L + 0x10]` node, `[L + 0x48]` list, `[L + 0x50]`, the put pointer reset
+  (`0x4F202C0`). **`[0x75E7360]` is a cache of list objects per command allocator.** A ring block is reused only once
+  its allocator's serial has passed: that is the fence-based recycling.
+- **Table copies:** `0x2484AA0(L, out, count)` takes count x `[0x75E7000]` bytes of a ring block (from `0x32130`,
+  `0x248C2A0`), filled by `0x4D9EFC0` (same callers; null descriptors from `0x75E7540`/`70`/`98[dim]`); compute twins
+  `0x248CA60` (from `0x248C6B0`) and `0x4EEC8D0`. Ring-address indirect draws (`0x248D1B0`, `0x248D500`, `0x555E800`,
+  `0x248CBE0`) use offset = pointer - `[0x75DF140]` in `[0x75DF108]`.
+- **Contract:** blocks of `[0x75DF1CC]` bytes from `[0x75DF1B8]`, bump-down per context; node references and
+  generations; a retire list per context; the pressure handshake (or a replacement of it whole, `[ctx + 0x12198]`
+  included); GPU address = `[0x75DF138]` + (pointer - `[0x75DF1B8]`); tables = ring pointer + `[0x75E73B0]`; the ring's
+  resource also spans `[0x75DF148]`/`[0x75DF150]`.
+- **Replace together:** `0x1E86440`, `0x5C5FF00`, `0x247AC20`, `0x2473090`, `0x2481C30`, `0x5C280`, `0x4E9B480` /
+  `0x4E9B470`, `0x49B0` / `0x49A0`, `0x4D9D990`, `0x4E32440`, `0x4D9F450`, `0x4D9F3E0`, `0x4E32420`, `0x4D9F420`,
+  `0x4DA9F50` / `0x4DA9F80`, `0x4430`, `0x6B10`, `0x37A50`, `0x56CB0`, `0x56F60`, `0x4E88F60`, `0x4DAD000`, `0x188430`,
+  `0x4D9F200`, `0x4D9F510`, `0x4EECCB0`, `0x4EECB40`, `0x2484AA0`, `0x248CA60`, `0x4D9EFC0`, `0x4EEC8D0`, `0x517A290`,
+  `0x378C0`, `0x4C100`, `0x4F4210`, `0x555E570`, `0x555E800`, `0x2472E80`, `0x2474A90`.
+
+### 11.3 The graphics state path
+
+- **Draw wrappers** (`0x248CE00`, 17 callers; `0x248D000`, `0x248D1B0`, `0x248D350`, `0x248D500`, `0x555E800` share
+  its start): (1) the list `[ctx + 0x127C8]` (made lazily by `0x188430`); (2) m = (`[ctx + 0x20]` & the lane table
+  `0x615C3A0`) | `[ctx + 0x12520]`, kept in `+0x12520`, `+0x20` cleared; (3) when m & `0x30000000000` and the pre-draw
+  callback `[ctx + 0x122C0]` is set, call it (X += `0x4000000` around it); (4) when m & `0xFFFFFF8FFFFF0F00`:
+  `[ctx + 0x12528] |= [ctx + 0x20]`, `[ctx + 0x12520] = 0`, call `0x32520(ctx, m | ...)`; else when m != 0 only
+  `0x32130`; (5) when m & `0x700000F0FF`, `[ctx + 0x12528] |= 0x700000F0FF` (so compute resends its roots, G); (6)
+  `[ctx + 0x121A4] = 1`, `0x4E34010(L)` (flushes barrier groups when `[L + 0x1B1A0]` != 0, `0x320E0`); (7) when
+  `[ctx + 0x32148]` is set, the draw (inline `0x4004C200`/`0x4004E700`, or slot `0x68`). Indirect variants end in
+  ExecuteIndirect (`0x1E8`) with `[0x75E75D8]`, `[0x75E75E0]`, `[0x75E75F8]` (`0x555E800`).
+- **`0x32520(ctx, mask)`, block by block** (on L = `[ctx + 0x127C8]`; offsets are context fields):
+
+  | # | Block | Reads (cache, dirty bit) | List call |
+  |---|---|---|---|
+  | A | topology | `+0x1237D` against the cache `+0x123FD`, every time; table `0x61ECF30` (types 6 and 0x13 give 4) | inline `0xC000B600` or `0xA0` |
+  | B | shading rate | `+0x12380` against `+0x12400` | `0x3F0` |
+  | C | pipeline | `[+0x12330]` if already resolved; else on mask & `0x80FD0000` a key from `+0x12320` (16 B), `+0x12378`, `+0x1236E`, `+0x1236C`, `+0x1237A & 0x7F`, `+0x1237D` mapped, `+0x12410` (9 B), `[+0x126E2]` -> `0xB5A5D0` (wrapper cached in `+0x123B0`); waits while compiling (`[+0x126E2] == 1`, `[wrapper + 0x1D]`); `[ctx + 0x32148] = [wrapper + 0x38]`, root signature `[[wrapper + 8] + 0x80]`; the pipeline's bytes `+0x10`..`0x30` to `L + 0x544` | `0xC8` (inline copy) and `0x110` |
+  | C2 | pixel-shader depth order | `[[wrapper ...] + 0x55] & 0x40` against `[+0x47A88]` | `0x258` |
+  | D | index buffer (bit `0x18`) | `[+0x12638]` (view: `+0x38` address, word `+0xC` format) | inline `0x4001B700` or `0x178` |
+  | E | vertex buffers (bit `0x1D`) | `+0x12530`.. | inline `0xC6` or `0x180` |
+  | F | stencil reference (bit `0x19`) | `+0x12368` -> `+0x123E8` | inline `0xC000B800` or `0xC0` |
+  | G | a value (bit `0x15`) | `+0x12360` against `+0x123E0` | `0x470` (sample mask, G) |
+  | H | blend factor (bit `0x1A`) | `+0x12310` -> `+0x12390` | `0xB8` |
+  | I | render targets (mask & `0x500000`) | count `[+0x1268C]`, views `[+0x12640 + 8i]` (`+8` texture, `+0x18`/`+0x1C` range, `+0x20` RTV handle), the DSV alike; each through the tracker `0x4DBD6C0` (usage `0x10E` target, `0x100 + n` depth) when `[ctx + 0x1220C] == 1`; `[+0x121A4] = 1`, then `0x4E34010` | `0x190` (bit `0x16`; `+0x1236E` cached in `+0x123EE`) |
+  | J | depth bounds (mask & `0x40500000`) | `+0x12370` (two floats) or the default `0x6159BC0` when the depth format's table entry (`0x75A58C0[+0x1236E] + 0x44`) is 0; cache `+0x123F0`/`F4` | `0x230` |
+  | K | scissor (mask & `0x18000000`) | `+0x12338`/`+0x12340` (float), `+0x12350`/`+0x12358` (integer), clamped; cache `+0x123D0` | `0xB0` |
+  | L | viewport (bit `0x1B`) | `+0x12338` (24 B), `+0x12348`; caches `+0x123B8`, `+0x123C8` | `0xA8` |
+  | M | tail | `0x4E34010`; when mask & `0x700000F0FF`, `0x32130` | |
+
+- **`0x32130(ctx, mask)`**, with the shader layout `[ctx + 0x12328]` and the header table `L + 0x144 + 4i`: tables i =
+  0..3 (root index `[layout + 0x50 + i]`, 0xFF unused; table object `[layout + 0x30 + 8i]`, its `+8` word the count;
+  pending `[ctx + 0x32160 + 8i]`, last sent `[ctx + 0x32180 + 8i]`); on bit `0x1011 << i` with nothing pending the table
+  is built (`0x2484AA0` + `0x4D9EFC0`), `[0x75E73B0]` added, and the pair written or slot `0x120` called; bit `0x10`
+  resends. Root SRVs (bit 36: count `[layout + 0x59]`, start `[layout + 0x58]`, values `[ctx + 0xDA40 + 8i]`, slot
+  `0x160`), root UAVs (bit 37: `[layout + 0x5B]`, `[layout + 0x5A]`, `[ctx + 0xDA80 + 8i]`, `0x170`), constants (bit 38:
+  `[layout + 0x57]` count, `[layout + 0x56]` index, values at `ctx + 0x47A48`, `0x140`).
+- **Contract:** every dirty-bit position in `ctx + 0x20` and the lane table `0x615C3A0`; the last-sent caches
+  (`+0x123B0`..`0x12400`, `+0x32180 + 8i`) are the only de-duplication; `[ctx + 0x32148]` gates the draw; `[ctx +
+  0x121A4] = 1` after a draw means "the list has work".
+- **Replace together:** `0x248CE00`, `0x248D000`, `0x248D1B0`, `0x248D350`, `0x248D500`, `0x555E800`, `0x32520`,
+  `0x32130`, `0x248C2A0`, `0x248C6B0`, `0x4E34010`/`0x320E0`, `0xB5A5D0` (and its compile path), `0x188430`, and the
+  setters writing `ctx + 0x12310`..`0x12410` and `ctx + 0x20`.
+
+### 11.4 The texture state tracker
+
+- **Ids and records:** `0x1F76810(count)` makes the table `[0xA943AC0]` (count pointers) and `[0xA943AB8]` (count), and
+  a 16-bit id free list (array `[0x75D59A8]`, head `[0x75D59B0]`). A texture's id is `word[tex + 0x12]` (valid when id
+  - 1 < `[0xA943AB8]`). `0x48D790` makes the record (callers include `0x325090`, `0x34BEB0`, `0x1DEFED0`, `0x4FAFE50`,
+  `0x501F390`, `0x52A40A0`, `0x56F7F50`, `0x5CAB9B0`), `0x1088A0` frees it (from `0x34BEB0`, `0x1DEFED0`, `0x4FAFE50`).
+  Size `0x84 + 96 x nsub` (12 contexts x 8 bytes per subresource; nsub = mips x slices; another rounded size when
+  `flags & 0x60`, G).
+- **Record:** `+0x00` five per-list-slot pending first-use nodes (slot `[ctx + 0x12300]`, 0..4); `+0x28` five more
+  values, cleared when the epoch changes; `+0x50` twelve per-context epochs (context index `[ctx + 0x12190]`); `+0x80`
+  word nsub; `+0x82` a word (G); `+0x84 + (context index x nsub + subresource) x 8` {state, epoch}. An entry is valid
+  only when its epoch equals the context's `[ctx + 0x12194]`. **Each context writes only its own column, so the shared
+  records need no lock.**
+- **Entry points:** the tracker is on when `[ctx + 0x1220C] == 1` (a mode byte `[ctx + 0x12295]`, values 0-2, not
+  traced). `0x4DBCE00(ctx, flag, texture, range, usage & 0x3F | flags)` (640 callers) -> `0x4DBD6C0` -> `0x4DBDA30`;
+  `0x4DBE2C0` -> `0x4DBF3C0` emits. `0x4DBE1A0` normalises the usage (ids 0..0x20, flags `0x40`, `0x100`; the table
+  `0x61E0760` gives the state; `0x10000000` for "write", G). `0x4DBD700` handles a first use in the list slot: a
+  pending node from the context's pool (`[ctx + 0x121B0]`..`0x121D8`; size from `0x4DBD8F0` = 0x10 + ceil(nsub x 10 / 8);
+  filled by `0x4DBD870`), chained on `[ctx + 0x12760]` (the first state each subresource needs, G); its consumer at
+  list close is not found (probably in `0x57130` or `0x57300`, G).
+- **Barriers:** a known state that differs from the wanted one goes to `0x4DBF3C0`: usage -> sync/access
+  (`0x4E3A780`/`0x4E3A820`) and layout (`0x4DBFFB0`), emitted through `0x4DC0050` -> `0x99F0`, which appends a 64-byte
+  texture barrier at `L + 0x11160 + ...` (six dwords of sync/access/layout before and after, the resource `[tex +
+  0x20]`, mip and array range, plane, a flag), adds a group (16 bytes at `L + 0xA0`; counts `[L + 0x1B1A0]`, `[L +
+  0x1B1A8]`) and sets `ctx + 0x24 |= 2`; at 0x100 groups or 0x400 barriers it flushes (`0x4E34020`). The flush
+  (`0x4E34010` -> `0x320E0`, slot `0x490`) runs before draws, dispatches and OMSetRenderTargets. `0x4DC0070` skips
+  identical before/after usages (and a `0x980` case, G).
+- **Contract:** the id from `word + 0x12`, the record from `[0xA943AC0][id - 1]`, freed with the texture; the epoch
+  rules above; a texture a context has not seen is "unknown", so the resolve step at submission makes the fix-up
+  barriers; barriers flushed before every draw, dispatch and render-target bind.
+- **Replace together:** `0x4DBCE00`, `0x4DBD6C0`, `0x4DBD700`, `0x4DBDA30`, `0x4DBE2C0`, `0x4DBF3C0`, `0x4DBE170`,
+  `0x4DBE1A0`, `0x4DBE210`, `0x4DBE690`, `0x4DBE2F0`, `0x4DBE480`, `0x4DC0070`, `0x4DBFFB0`, `0x4E3A780`, `0x4E3A820`,
+  `0x99F0`, `0x95E0`, `0x320E0`, `0x1F76810`, `0x2477F00`, `0x48D790`, `0x1088A0`, and the resolver at list close (not
+  found).
+
+### 11.5 Still open after the fifth pass
+
+The resolver of first uses at list close (the consumer of `[ctx + 0x12760]`); who sets `0x2000000` in the ring's
+shared word; which threads pop and push descriptors; the readers of the read-back rings (`0x1ADC2C0`); slot `0x470`;
+the sampler pool; the record's alternate size; the inline header top byte (`0xC0` state packets, `0x40` draws and root
+arguments; not needed while the inline path stays closed).
