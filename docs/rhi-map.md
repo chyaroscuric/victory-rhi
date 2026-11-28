@@ -827,3 +827,93 @@ The resolver of first uses at list close (the consumer of `[ctx + 0x12760]`); wh
 shared word; which threads pop and push descriptors; the readers of the read-back rings (`0x1ADC2C0`); slot `0x470`;
 the sampler pool; the record's alternate size; the inline header top byte (`0xC0` state packets, `0x40` draws and root
 arguments; not needed while the inline path stays closed).
+
+## 12. Sixth pass: the gaps before replacing a layer
+
+### 12.1 CPU reads of descriptor memory
+
+- A scan of all functions for loads through pointers derived from the descriptor bases (`[0x75E74E8]`, `[0x75DF188]`,
+  the RTV/DSV/sampler bases, the null handles `0x75E7540`..) finds only three readers of descriptor memory that are not
+  copies: the free lists reading a free slot's next index (`0x2474390` RTV, `0x2474400` DSV, `0x55AC280` main).
+- **Every other CPU read is a 32-byte copy:** `0x4FD2B50`, `0x4FD2BF0`, `0x4FD2C60`, `0x555EB70` (from the null handles
+  `[0x75E7540 + dim x 8]` or a view's handle) and `0x4E31BB0` (the scratch descriptor) test `[[0x8759D00] + 0x18]`: 0
+  copies with two xmm moves, non-zero calls CopyDescriptorsSimple (device `0xC0`). The layer sets that byte, so these
+  reach the layer. The ring-table fills `0x4D9EFC0` and `0x4EEC8D0` copy with ymm loads and stores, always, without the
+  test.
+- No comparison, hash, debug use or read-back of a resource address from a descriptor was found near the 28 pop sites.
+  (A scan for loads through `[view + 0x18]` across the whole program is too noisy to be conclusive.)
+
+### 12.2 Threads
+
+- Pops and pushes are lock-free (compare and swap). Their call chains could not be tied to thread entries statically
+  (virtual dispatch); by their callers, pops run where resources and views are made (loading, jobs, render) and pushes
+  in destructors, on any thread (G).
+- **Start-up thread:** `0x22406F0` -> `0x43A4900` -> `0x5804360` -> `0x19F4DF0` -> `0x2478440`: the 17 init pops, the
+  heaps, `0x247AF60` / `0x5CABC40` (the five class semaphores) and `0x5CABA60` (starts the submit thread `0x2481E90`).
+- **Render main thread:** entry `0x23CEFB0` -> `0x120790` -> `0xC9E330` -> `0xC9E5E0` -> `0x24846D0` (frame end); also
+  `0xCE03D0` -> `0x2483F40` -> `0x2484180` (installs the thread's context). `0x247AF60` is init, not the frame.
+- **Subrender workers:** `0x43C4140` -> `0x43C4370` installs the worker's graphics and compute contexts in TLS
+  (`[[gs:0x58]] + 0x12A8`). Each thread owns its context; about 100 functions swap it for a while. **Table copies run on
+  every recording thread at once, each on its own context.**
+- Thread entries made through `0x1AD0EF0` / `0x23CEED0`: `0x442FA80`, `0x2215A60`, `0x23CEFB0`, `0x28C70A0`,
+  `0x2A8B060`, `0x2A8B700`, `0x33A45C0`, `0x3DA3D60`, `0x41EA2B0`, `0x41F18B0`, `0x5B94C00`, `0x41EC190`, `0x25785C0`,
+  `0x2592C40`, `0x2217090`, `0x2481E90`, `0x5B6BF10`, `0x41EB4F0`.
+- **All views made again in one go:** `0x2473850` remakes every registered view (per-slot lists at `0x75EAE98`,
+  `0x75EAEA0`), from `0x2473560` (vtable `0x61ECD10` slot 2) after the bulk teardown `0x2473690` when `[0x801335C]` is 1:
+  a device reset or heap rebuild, not per frame (G).
+- **Submission:** recording threads queue closed lists into `0x75E0E98` (256 x 0x50-byte slots) with `0x2A42D0` (from
+  `0x57300`, `0x60780` (reached from `0x43C38A0`), `0x24846D0`, the Subrender job's end `0x43C4370`); `0x50BB280` drains it
+  (through `0x1F6330`) into the submit thread's ring `0x75DF298` (0x60 x 0x48 bytes, mutex `0x75E0DA8`, semaphore
+  `0x75E0DD0`). The submit thread does not touch descriptors.
+
+### 12.3 The tracker's resolve at list close
+
+- Two chains per list: **A**, the first usage each subresource needs (`0x4DBD700` / `0x4DBD870`; head `[ctx + 0x47A38]`,
+  tail `[ctx + 0x12760]`; 10 bits per subresource: a 9-bit usage and a flag), and **B**, the last state each subresource
+  was left in (`0x4DBE4B0` / `0x4DBE5E0`; head `[ctx + 0x47A40]`, tail `[ctx + 0x12768]`; 9 bits). Nodes `{next, texture,
+  packed bits}`; tails set up by `0x4E8A480`.
+- **The resolver is `0x2A42D0`**, the enqueue of a closed list, on the closing thread: (1) `0x2474F80([packet + 0x50])`
+  walks chain A; for each node `0x4E3B090` unpacks the needed usages (`0x4E3B3F0`), switches TLS to the **default
+  context** `0x75DEFE8` and asks the tracker (`0x4DBD6C0`) there; (2) the first needed barrier begins a fix-up list on
+  that context (`0x36BC0`, `[0x75DEFF0] = 1`), through the normal `0x4DBF3C0` -> `0x99F0`; (3) `0x4E9E100` -> `0x60780`
+  ends it (`0x4DA9E70` + `0x2A42D0`), so **the fix-up list is queued in front of the list it fixes**; (4) the packet is
+  queued; (5) `0x4DA9930([packet + 0x58])` -> `0x4DA9960` -> `0x4DA9B00` / `0x4DA9C70` writes chain B's last states into
+  the default context's column.
+- **The global state is the default context's column** of the same records (`rec + 0x84 + (default index x nsub + sub)
+  x 8`, default index `[0x75DEFE8 + 0x12190]`). At close `0x57300` -> `0x1533190` / `0x15331D0` sets each touched
+  texture's epoch for that context (`rec + 0x50 + ctx x 4`) to `~epoch`, so the next list starts from "unknown".
+- Not found: where the chain heads become the packet's `+0x50` / `+0x58`.
+
+### 12.4 The ring's pressure word
+
+- X (`[ctx + 0x12198]` points at it; default `0x75A4828`) is set by `0x4E8A410` (from `0x4E8A350`, callers `0x2484180`,
+  `0x43C4370`). Bit 25 (`0x2000000`) is tested by `0x49B0`, `0x31B90`, `0x2474E20`, `0x37A50`, `0x9796D0`, `0x4430`,
+  `0x6B10`. `0x2474E20(semaphore, ctx)` takes a credit from a 64-bit counter; when empty and bit 25 is set it closes the
+  context's list (`0x56F60`) or drains the queue (`0x1A85220` -> `0x50BB280`). `0x9796D0` spins until the pattern shows
+  when `[ctx + 0xC] == 1`, then closes the list; otherwise drains.
+- **Who sets bit 25 was not found** (no matching or/bts/add/mov over the whole code; a compare-and-swap of a built value,
+  G): a "close your list now" request from whoever finds the ring starved (G).
+- The class semaphores `0x75DEFC0`..`E0` (`CreateSemaphoreExW`, made by `0x5CABC40`, closed by `0x2483AD0`) are waited on
+  only in `0x37A50` -> `0x2A1BE0` -> `0x569F0`; no ReleaseSemaphore names them.
+
+### 12.5 Read-back rings
+
+- `0x1D40F90` -> `0x1ADC2C0` fills a ring: `+0`/`+8`/`+0x10` three buffers, `+0x40 + slot x 4` a stamp per slot, `+0x4C`
+  the read index, `+0x50` the write word (`frame [0xA9437AC] << 4 | slot | 0x80000000`), `+0x54` count and flags (flag 8:
+  one buffer, immediate; otherwise 3: `0x4F244D0`), `+0x58`/`+0x60`/`+0x68` UAV views. Slot = `0x4F244B0(count, index)`.
+- **Writer** `0x53F1950(ring, ctx)` (after the dispatch): stamp[slot] = 2C + 1, C = `[0xABCE29C]` (or `*[0xABCE2A8]` when
+  `[ctx + 0x12D8] & 6`); flag-8 rings close the list at once (`0x9796D0`).
+- **Reader** `0x524DAB0(ring, out)` (advance `0x524DBF0`): a slot is readable once 2C - stamp + 1 >= 6, **three ticks of
+  the counter after it was written** (two with the context flag), immediately for flag-8 rings; **no fence wait**. Then
+  `out + 0x30` = the buffer and a tail jump to `0x5121690` (the read itself, not traced).
+- Users traced: terrain virtual texture (`0x32860D0`, ring `0x87B2AF0`, recorder `0xFBF540` which also reads), puddle
+  detection (`0x57010F0`, ring `0x84DB960`, recorder `0x328EF50`, dispatch 8x8x1). Visibility buffer `0x1DFEBA0` and
+  cascade-shadow classification `0x5A8C1F0` (ring at `[obj + 0xB0]`): creation only.
+- For the layer: these buffers are read three frames after they are written, without a fence, so their copy-back does
+  not need to be immediate.
+
+### 12.6 Still open
+
+Who sets the ring's bit 25 and wakes the class semaphores; what increments `[0xABCE29C]`; how the chain heads become
+the packet's `+0x50`/`+0x58`; which threads run the 28 pops and the pushes; the read in `0x5121690` and the readers of the
+visibility buffer and shadow classification; readers of descriptors in functions without unwind data.
