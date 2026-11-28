@@ -647,12 +647,24 @@ fn new_list(
     }
     tracing::debug!(kind, "command list");
     #[cfg(windows)]
-    if thin::on() {
+    let thin = thin::on();
+    let list = if thin {
         let mut list = boxed(kind, pipeline, true);
+        #[cfg(windows)]
         list.thin.begin(kind, pipeline);
-        return object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+        list
+    } else {
+        boxed(kind, pipeline, false)
+    };
+    #[cfg(not(windows))]
+    let list = boxed(kind, pipeline, false);
+    let hr = object::hand_out(LIST, list, iid, &LIST_IIDS, out);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if hr == S_OK && !out.is_null() {
+        // SAFETY: `out` was written by `hand_out`.
+        crate::census::list_created(unsafe { *out } as usize);
     }
-    object::hand_out(LIST, boxed(kind, pipeline, false), iid, &LIST_IIDS, out)
+    hr
 }
 
 /// A list; with `thin` one whose calls are written down (it has no host list).
@@ -701,7 +713,22 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
     });
     #[cfg(not(windows))]
     let _ = pipeline;
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(table) = crate::census::list_table(crate::device::newer(), thin) {
+        list.object.set_table(table);
+    }
     list
+}
+
+/// The plain function table of a list of this kind, for the call census to copy.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn census_source(newer: bool, thin: bool) -> &'static [*const (); 160] {
+    match (newer, thin) {
+        (true, false) => &NEWER_LIST_FUNCTIONS.0,
+        (false, false) => &LIST_FUNCTIONS.0,
+        (true, true) => &NEWER_THIN_FUNCTIONS.0,
+        (false, true) => &THIN_FUNCTIONS.0,
+    }
 }
 
 extern "system" fn allocator_query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

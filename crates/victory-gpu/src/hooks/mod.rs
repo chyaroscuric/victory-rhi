@@ -157,6 +157,8 @@ pub fn install(base: usize, size: usize, site: &Site, target: usize, kind: Kind)
 
 /// Installs every hook whose switch is on. Called once, before the title runs.
 pub fn install_hooks(base: usize, size: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::census::init(base, size);
     descriptor_flush::install(base, size);
     batch::install(base, size);
 }

@@ -195,7 +195,15 @@ pub(crate) extern "system" fn create(
         object: Object::new(&FUNCTIONS),
         blob,
     });
-    object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let census_blob = root.blob.clone();
+    let hr = object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out);
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if hr == crate::object::S_OK && !out.is_null() {
+        // SAFETY: `out` was written by `hand_out`.
+        crate::census::root_created(unsafe { *out } as usize, &census_blob);
+    }
+    hr
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {

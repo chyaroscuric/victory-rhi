@@ -494,3 +494,41 @@ either unused or reached through another path (runtime census). Every dispatch i
 The contents of the root header tables; the meaning of the top byte `0x40` / `0xC0`; real call counts of slots `0x70`,
 `0x80`, `0x88`, `0x98`; the source of the per-context list pool; slots `0x3F8` and `0x400`; when the read-back rings
 are read; how many root-signature layouts exist; when the streaming pool frees and reuses pages.
+
+## 9. Runtime call census (opening, GTX 970, 2026-11-28)
+
+`VICTORY_CALL_CENSUS=1` (diagnostics) puts a stub in front of every device and list slot the layer implements and
+counts calls by slot and by the title function that called (its return address). One run of the opening, in the
+world, per frame:
+
+| Call | Per frame | Main callers (per frame) |
+|---|---|---|
+| device `0x230` CreatePlacedShaderResourceView | 4,275 | `0x4D9DE06` (2,495), `0x4D9F369` (1,566), `0x4E32624` (94), `0x4ECC821` (75) |
+| device `0xC0` CopyDescriptorsSimple | 3,718 | `0x4FD2BDD` (3,413), `0x4FD2C5C` (170) |
+| list `0x120` SetGraphicsRootDescriptorTable | 3,591 | |
+| list `0x118` SetComputeRootDescriptorTable | 2,133 | |
+| list `0x1E8` ExecuteIndirect | 2,124 | `0x555E97C` (696), `0x248D690` (56) |
+| device `0x88` CreateConstantBufferView | 2,070 | `0x4D9F627` (58) |
+| list `0xC8` SetPipelineState | 2,005 | `0x248C734` (85) |
+| list `0x140` SetGraphicsRoot32BitConstants | 1,614 | |
+| list `0x70` **Dispatch** | 1,396 | `0x2951BA` (337), `0x4E80443` (112), `0x4E806AC` (112), `0x4E3D1AF` (109) |
+| list `0x160` SetGraphicsRootSRV | 1,387 | `0x32327` |
+| list `0x138` SetComputeRoot32BitConstants | 1,019 | `0x248C606` (603) |
+| list `0x110` SetGraphicsRootSignature | 928 | all from `0x327CB` |
+| list `0x490` barrier groups | 638 | |
+| list `0x108` SetComputeRootSignature | 396 | mostly `0x248C379` |
+| list `0x168` SetComputeRootUAV | 342 | the layer itself (mesh emulation) |
+| list `0x100` SetDescriptorHeaps, `0x458` ResetX, `0x48` Close | 193-195 | |
+
+- **Corrections:** direct `Dispatch` (`0x70`) is used heavily (1.6 million calls in the run); section 8.2 found no
+  site. `CopyTextureRegion` (`0x80`), `CopyResource` (`0x88`), `ResolveSubresource` (`0x98`), `0x3F8` and `0x400`: no
+  calls at all.
+- **Descriptors are made again every frame:** about 4,300 SRVs and 2,100 CBVs created and 3,700 descriptors copied
+  per frame, from a handful of call sites. That churn is a large share of the layer's CPU work and the strongest
+  hook target after the descriptor flush.
+- **Root signatures:** 106 made; 36 distinct ones set on compute, 23 on graphics (all graphics ones set from
+  `0x327CB`). The layer keeps nothing in the title-visible header tables (`list + 0x144`/`0x344`), so their real
+  values can only come from a console runtime's behaviour, not from this layer.
+- **Command lists:** 620 of 625 come from `CreateCommandListX` called at `0x17F6D3B`; the pool at `[0x75E7360]` does
+  not hold the layer's list objects directly (its layout is still open).
+- Still open: when the read-back rings are read, the inline headers' top byte, the streaming pool's reuse timing.

@@ -41,7 +41,7 @@ pub fn guid_text(g: &Iid) -> String {
 
 #[repr(C)]
 pub struct Object {
-    functions: *const *const (),
+    functions: std::sync::atomic::AtomicPtr<*const ()>,
     /// Device index (bits 0-2) and bookkeeping bits; all zero.
     bits: u32,
     refs: AtomicU32,
@@ -52,10 +52,24 @@ unsafe impl Sync for Object {}
 impl Object {
     pub(crate) const fn new<const N: usize>(table: &'static Table<N>) -> Self {
         Object {
-            functions: table.0.as_ptr(),
+            functions: std::sync::atomic::AtomicPtr::new(table.0.as_ptr().cast_mut()),
             bits: 0,
             refs: AtomicU32::new(0),
         }
+    }
+}
+
+impl Object {
+    /// An object whose function table is another one (the call census's stubs, `crate::census`).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn with_table(table: *const *const ()) -> Self {
+        Object { functions: std::sync::atomic::AtomicPtr::new(table.cast_mut()), bits: 0, refs: AtomicU32::new(0) }
+    }
+
+    /// Points the object at another function table (the title may be running: one atomic store).
+    #[cfg(all(windows, feature = "diagnostics"))]
+    pub(crate) fn set_table(&self, table: *const *const ()) {
+        self.functions.store(table.cast_mut(), Ordering::Release);
     }
 }
 
@@ -373,7 +387,7 @@ pub(crate) const fn missing_table<const KIND: usize, const N: usize>() -> [*cons
 #[cfg(test)]
 pub(crate) fn slot<F: Copy>(object: This, offset: usize) -> F {
     // SAFETY: `object` is ours and its table has the slot.
-    let f = unsafe { *(*object).functions.add(offset / 8) };
+    let f = unsafe { *(*object).functions.load(Ordering::Relaxed).add(offset / 8) };
     // SAFETY: the caller names the slot's signature.
     unsafe { std::mem::transmute_copy(&f) }
 }

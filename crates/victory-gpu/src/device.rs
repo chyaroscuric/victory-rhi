@@ -399,6 +399,12 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     E_NOTIMPL
 }
 
+/// The call census (`VICTORY_CALL_CENSUS=1`): gives the device the table `build` makes from the plain one.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn census_hook(build: impl FnOnce(&'static [*const (); 160]) -> *const *const ()) {
+    DEVICE.object.set_table(build(&FUNCTIONS.0));
+}
+
 /// The host device's state: the console's device is removed when the host's is
 /// (VIctory 13185f5: the default answer, E_NOTIMPL, reads as a lost device).
 extern "system" fn removed_reason(_: This) -> HRESULT {
