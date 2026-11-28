@@ -94,6 +94,8 @@ pub(crate) fn take(resource: This, first: u32, there: u64) -> Option<Taken> {
 }
 
 fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _census = crate::heapcensus::scope(crate::heapcensus::Sub::TextureQueue);
     workers()?;
     let turned_down = || {
         STATS[4].fetch_add(1, Relaxed);

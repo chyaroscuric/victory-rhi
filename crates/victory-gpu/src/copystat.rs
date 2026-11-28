@@ -392,6 +392,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            crate::heapcensus::note(at, layout.size(), true);
         }
         at
     }
@@ -402,6 +403,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
         if !at.is_null() {
             own(layout.size(), true);
             big(at, layout.size(), true);
+            crate::heapcensus::note(at, layout.size(), true);
         }
         at
     }
@@ -409,6 +411,7 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
     unsafe fn dealloc(&self, at: *mut u8, layout: std::alloc::Layout) {
         own(layout.size(), false);
         big(at, layout.size(), false);
+        crate::heapcensus::note(at, layout.size(), false);
         // SAFETY: the caller's contract, passed on.
         unsafe { std::alloc::System.dealloc(at, layout) };
     }
@@ -421,6 +424,8 @@ unsafe impl std::alloc::GlobalAlloc for Counting {
             own(size, true);
             big(at, layout.size(), false);
             big(moved, size, true);
+            crate::heapcensus::note(at, layout.size(), false);
+            crate::heapcensus::note(moved, size, true);
         }
         moved
     }
@@ -488,7 +493,9 @@ mod own_tests {
     /// and only for at least this block).
     #[test]
     fn a_block_is_counted_while_it_lives() {
-        let block = vec![1u8; 8 << 20];
+        // Kept from the optimiser: an allocation never read may be left out
+        // altogether, and then nothing is counted.
+        let block = std::hint::black_box(vec![1u8; 8 << 20]);
         assert!(owned(3) >= 8 << 20);
         assert!(owned(7) >= 1);
         drop(block);
@@ -1393,6 +1400,7 @@ pub(crate) fn log(frames: f64) {
         .collect();
     tracing::info!("  list calls by thread: {} threads; {}", recorders.len(), busiest.join(", "));
     log_memory();
+    crate::heapcensus::log();
     let ranges = RANGES.lock().unwrap_or_else(|e| e.into_inner()).take();
     let mut ranges: Vec<_> = ranges.into_iter().flatten().collect();
     ranges.sort_by_key(|&(_, (_, bytes, _, _))| std::cmp::Reverse(bytes));

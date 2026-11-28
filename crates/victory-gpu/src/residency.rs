@@ -95,6 +95,29 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
+/// Whether this PC has little RAM: under 24 GiB of physical memory in all
+/// (`VICTORY_SMALL_MACHINE=1`: yes, `0`: no). The layer's caches were sized on a 32 GiB PC;
+/// on a 16 GiB one the process held 12.6 to 13.9 GB private (run fox-plan1-fix1, 2026-11-27)
+/// and the commit limit (30 GB) was nearly reached. Where this is true the caches that only
+/// keep idle or made-ahead memory keep less ([`scratch_spare_most`], `crate::ahead`,
+/// `crate::pool::room`); nothing that holds live data changes size.
+pub(crate) fn small_machine() -> bool {
+    static SMALL: OnceLock<bool> = OnceLock::new();
+    *SMALL.get_or_init(|| match std::env::var("VICTORY_SMALL_MACHINE").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => memory_status().is_some_and(|s| s.ullTotalPhys < 24 * GIB),
+    })
+}
+
+/// The most bytes of scratch chunks (4 MiB each, upload memory) kept while no list holds them
+/// when `VICTORY_KEEP_FREED` does not keep 1 GiB: 128 MiB, 64 MiB on a [`small_machine`]
+/// (209 chunks, 138 MB alive, 22 MB spare in the world frame: the spare ones are few, the
+/// saving is the idle tail after a loading screen's lists).
+pub(crate) fn scratch_spare_most() -> u64 {
+    if small_machine() { 64 << 20 } else { 128 << 20 }
+}
+
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
     if was {
         physical < 5 * GIB || commit < 6 * GIB

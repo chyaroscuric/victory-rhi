@@ -3165,6 +3165,8 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _census = crate::heapcensus::scope(crate::heapcensus::Sub::Shadow);
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -5079,6 +5081,8 @@ fn buffers_read() -> std::sync::RwLockReadGuard<'static, BTreeMap<(u64, usize), 
 
 /// A title buffer exists at `start` (`len` bytes).
 pub(crate) fn register(resource: usize, start: u64, len: u64) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _census = crate::heapcensus::scope(crate::heapcensus::Sub::Shadow);
     buffers().insert(
         (start, resource),
         Entry {

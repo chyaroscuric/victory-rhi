@@ -143,6 +143,24 @@ no recompression and no cache of our own: its host copy is made from levels 1 to
 **Expected.** Each such texture takes a quarter of its bytes: about 790 MB to 200-250 MB for the textures resident
 now, and room for the 4,362 that wait. The picture is softer up close.
 
+### Result of fix 4 (2026-11-28): not the cause, left out
+
+Implemented as `VICTORY_TEXTURE_HALF=1` (2D, single-layer textures the title fills, 512 or more on a side, placed
+ones included; views shifted a level down) and measured in the opening against fix 1, same switches:
+
+| | Fix 1 | + half-size textures |
+|---|---|---|
+| Title textures with a host copy | 5,190 in 788 MB | 7,175 in 787 MB (+38 %) |
+| Card in use | 3,543 MB | 3,326 MB |
+| Title textures still without a copy | 4,614 | 8,132 (the run asked for more) |
+| Private RAM | 14.3 GB | 13.8 GB |
+| Median frame, world | 310 ms | 289 ms |
+| 5 s windows with a frame over 1 s | 2 | 6 (worst 9.8 s) |
+
+The same card memory held more textures, but the game ran no better: by eye it was worse. The stalls follow RAM
+paging, which this does not touch; the textures were not what made it lag. The code is kept out of the branch
+(a patch beside the run notes) and the RAM side (plan 2, change 2) comes first.
+
 ## Fix 5: RAM switches made the default on small machines
 
 Under 24 GB of RAM the switches measured above become the defaults: `VICTORY_WINDOW_KB=1024`,

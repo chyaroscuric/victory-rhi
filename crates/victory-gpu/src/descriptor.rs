@@ -423,6 +423,8 @@ impl Drop for SyncedHeaps {
 /// `VICTORY_HEAP_SYNC=0`: not done, as before. [`SYNCED`] counts.
 #[cfg(windows)]
 pub(crate) fn sync_heaps() {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let _census = crate::heapcensus::scope(crate::heapcensus::Sub::DescriptorSync);
     use std::sync::atomic::Ordering::Relaxed;
     if !sync_on() {
         return;

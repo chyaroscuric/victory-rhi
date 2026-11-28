@@ -57,10 +57,23 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else if pressure {
             1
         } else {
-            limit
+            limit.min(staging_kept())
         };
         pool.reclaim(tick, staging_limit, true);
     }
+}
+
+/// Empty blocks of staging buffers kept: [`STAGING_KEPT`] (8 blocks, 512 MB of the PC's memory),
+/// 2 (128 MB) on a [`crate::residency::small_machine`] (`VICTORY_STAGING_KEPT=<n>`). A block that
+/// holds a piece is never given back, only empty ones.
+fn staging_kept() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_KEPT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(if crate::residency::small_machine() { 2 } else { STAGING_KEPT })
+    })
 }
 
 fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {

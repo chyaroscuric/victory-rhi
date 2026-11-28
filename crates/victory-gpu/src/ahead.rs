@@ -22,8 +22,13 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 /// The size of the buffers made ahead: what a title buffer of up to 64 KiB is rounded to.
 pub(crate) const SIZE: u64 = 1 << 16;
 
-/// Kept in store once the first lot is made.
-const KEPT: usize = 1024;
+/// Kept in store once the first lot is made: 1,024 (64 MB of the PC's memory and 64 MB on the
+/// card), 256 on a [`crate::residency::small_machine`] (16 MB each; a scene start takes about a
+/// thousand a second and the thread refills a lot of 256 in well under a second, but the ones
+/// the title asks for in the same frame are made when asked, 0.8 ms a pair).
+fn kept() -> usize {
+    if crate::residency::small_machine() { 256 } else { 1024 }
+}
 
 /// A buffer the CPU maps, and where.
 struct Shared(ID3D12Resource, usize);
@@ -44,10 +49,18 @@ static CARD_WANTED: AtomicBool = AtomicBool::new(false);
 /// Taken from the store: buffers the CPU maps, buffers on the card.
 static TAKEN: [AtomicUsize; 2] = [AtomicUsize::new(0), AtomicUsize::new(0)];
 
+/// How many are made first when `VICTORY_BUFFERS_AHEAD` is not set: 4,096 (256 MB shared with the
+/// card and 256 MB on it), 1,024 on a [`crate::residency::small_machine`] (64 + 64 MB, as the
+/// launcher's `VICTORY_BUFFERS_AHEAD=1024` sets it; with the window switches that took the 16 GB
+/// test PC from 13.9 to 12.6 GB private).
+fn default_first() -> usize {
+    if crate::residency::small_machine() { 1024 } else { 4096 }
+}
+
 fn first() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(4096).min(16384)
+        std::env::var("VICTORY_BUFFERS_AHEAD").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(default_first()).min(16384)
     })
 }
 
@@ -144,9 +157,9 @@ fn fill() {
                     began.elapsed().as_secs_f64(),
                     TAKEN[0].load(Ordering::Relaxed),
                     TAKEN[1].load(Ordering::Relaxed),
-                    first().min(KEPT)
+                    first().min(kept())
                 );
-                want = first().min(KEPT);
+                want = first().min(kept());
             }
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;

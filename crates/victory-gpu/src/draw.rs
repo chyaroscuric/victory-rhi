@@ -3733,6 +3733,8 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _census = crate::heapcensus::scope(crate::heapcensus::Sub::Lists);
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -5221,6 +5223,8 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        #[cfg(all(windows, feature = "diagnostics"))]
+        let _census = crate::heapcensus::scope(crate::heapcensus::Sub::Lists);
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);

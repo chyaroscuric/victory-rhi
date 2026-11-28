@@ -2099,7 +2099,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 let limit = if keep_freed() && !crate::residency::limited_host_ram() {
                     SPARE_KEPT
                 } else {
-                    SPARE_MOST
+                    crate::residency::scratch_spare_most()
                 };
                 spare.give(chunk, size, limit)
             } else {
