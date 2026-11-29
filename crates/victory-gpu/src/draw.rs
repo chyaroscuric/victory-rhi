@@ -4660,23 +4660,32 @@ impl State {
     /// record.
     #[cfg(feature = "diagnostics")]
     fn watch_uavs(&self, plan: &TablePlan, compute: bool, stores: bool, name: &str) {
-        let Some(record) = crate::uavwatch::record() else {
+        let record = crate::uavwatch::record();
+        let control = crate::uavwatch::control_record();
+        if record.is_none() && control.is_none() {
             return;
-        };
-        for group in plan.groups.iter().filter(|g| g.has_uav) {
+        }
+        for group in &plan.groups {
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
                 continue;
             };
-            for u in group.entries.iter().filter(|u| u.kind == ResourceType::Uav) {
+            for u in &group.entries {
                 let handle = table + u64::from(u.table_offset_dwords) * 4;
                 if self.heap_of(handle).is_none() {
                     continue;
                 }
-                crate::uavwatch::looked();
                 // SAFETY: a descriptor slot in a title heap (checked above).
-                let words = unsafe { (handle as *const [u32; 4]).read_unaligned() };
-                if words == record {
-                    crate::uavwatch::hit(compute, stores, name);
+                let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+                if let Some(c) = control {
+                    crate::uavwatch::control_seen(words == c, u.kind == ResourceType::Srv);
+                }
+                if u.kind == ResourceType::Uav
+                    && let Some(r) = record
+                {
+                    crate::uavwatch::looked();
+                    if words == r {
+                        crate::uavwatch::hit(compute, stores, name);
+                    }
                 }
             }
         }

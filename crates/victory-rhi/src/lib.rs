@@ -173,16 +173,32 @@ static IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsi
 #[cfg(feature = "diagnostics")]
 const RING_UAV_HANDLE: usize = 0x75D_F130;
 
-/// `VICTORY_WATCH_RING_UAV=1`: the handle of the ring's UAV view, for `victory_gpu::uavwatch` (0 until the renderer's
-/// init made it).
+/// The global holding the handle of the SRV over the whole ring (made beside the UAV, bound as the read-only global
+/// `0x7B09BD38`): the control of the watch.
 #[cfg(feature = "diagnostics")]
-fn ring_uav_handle() -> usize {
+const RING_SRV_HANDLE: usize = 0x75D_F128;
+
+/// A handle the title keeps in the global at `rva` (0 until the renderer's init made it).
+#[cfg(feature = "diagnostics")]
+fn title_handle(rva: usize) -> usize {
     let base = IMAGE_BASE.load(std::sync::atomic::Ordering::Relaxed);
     if base == 0 {
         return 0;
     }
     // SAFETY: a global of the mapped image (8 bytes, aligned), written once by the title's init.
-    unsafe { std::ptr::read_volatile((base + RING_UAV_HANDLE) as *const usize) }
+    unsafe { std::ptr::read_volatile((base + rva) as *const usize) }
+}
+
+/// `VICTORY_WATCH_RING_UAV=1`: the handle of the ring's UAV view, for `victory_gpu::uavwatch`.
+#[cfg(feature = "diagnostics")]
+fn ring_uav_handle() -> usize {
+    title_handle(RING_UAV_HANDLE)
+}
+
+/// The control: the handle of the ring's SRV.
+#[cfg(feature = "diagnostics")]
+fn ring_srv_handle() -> usize {
+    title_handle(RING_SRV_HANDLE)
 }
 
 /// Installs every hook whose switch is on. Called once, before the title runs.
@@ -194,6 +210,7 @@ pub fn install_hooks(base: usize, size: usize) {
         IMAGE_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
         if std::env::var("VICTORY_WATCH_RING_UAV").is_ok_and(|v| v.trim() == "1") {
             victory_gpu::uavwatch::watch(ring_uav_handle);
+            victory_gpu::uavwatch::control(ring_srv_handle);
             eprintln!(
                 "VIctory: VICTORY_WATCH_RING_UAV=1: draws and dispatches binding the constant ring's UAV view are counted by whether their shaders store"
             );

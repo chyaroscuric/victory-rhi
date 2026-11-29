@@ -1132,3 +1132,8 @@ gives the counts and the pipelines whose storing stages bind it. No storing stag
 only read through its UAV and can be an upload heap whole. Storing stages binding it: those pipelines (a short list)
 are the ones whose shaders to read for a store to that register; the translation does not say which UAV a store
 goes to. Code: `victory_gpu::uavwatch` (generic), the handle in `victory-rhi` `lib.rs`.
+
+First run (2026-11-29, RX 7800 XT, opening to frame ~4,900): 1.43 million UAV table entries looked at, none held the
+ring's UAV record. Not yet trusted: that version compared 16 bytes of a 12-byte record and kept the first record
+read. It now compares the layer's 12 bytes, reads the record afresh, and watches the ring's SRV `[0x75DF128]` as a
+control (entries of any kind); if the control is never seen either, the check misses the bindings, not the game.
