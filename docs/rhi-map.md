@@ -1043,14 +1043,18 @@ them), and shader writes into the ring (13.2).
   pools (tables `0x77AE1D0`..`0x77AE4C8`) next to the graphics-state code; engine code fills what it returns
   (instance and skinning matrices: `0x792D0` copies `count x 64` bytes, `0x4E333F0` writes 3x4 matrices). It is the
   same pattern as the ring: memory the backend hands out for this frame.
-- **Not placed yet** (33 % of the data writes, about 8 faults a frame): `0x4E333F0` (from `0x4E332B0`, probably a
-  scratch user through its caller), `0x4F3F7B0`, `0x4F966A0`, `0x534DBA0`, `0x55DBD73`, `0x4F48740`, `0xA5DB50`,
-  `0x4E51A90` (calls the ring allocator). None calls the lock, ring, creation or scratch entry points directly or
-  through its direct callers.
+- **The rest, placed by walking callers up to three levels:** `0x4E333F0` (3x4 matrices, from `0x4E332B0` <-
+  `0x79D80`/`0x5117F50`), `0x4F3F7B0` (<- `0x4F3F640` <- `0x8EEE0`), `0x534DBA0`, `0x4F48740`, `0x4F48A20`,
+  `0x523C6F0` and the leaf matrix store `0x4F14845` all lead to callers of the scratch allocator `0x31E30`;
+  `0x4E51A90` calls the ring allocator. Left: `0x4F966A0` (copies into memory from the general allocator
+  `0x4F97130` -> `0x4D9C170`, 9,487 callers; called from `0x325270` next to the streamed texture's constructor and
+  `0x1ADCE60` next to the read-back ring: CPU objects, G), `0xA5DB50` and `0x55DBCF0` (no backend entry within three
+  caller levels): together under 2 faults a frame. The books do not say whether a write's address lies in a GPU
+  resource or only in the same block; a record of that would settle these last ones.
 - Memory the layer write-watches through the kernel (virtual reservations) is not in the books.
 
-Verdict after the run: nothing yet contradicts the approach. No engine writer of bulk data outside a backend path has
-been found; what remains is a handful of functions writing about 8 blocks a frame, to be placed one by one. The
+Verdict after the run: nothing yet contradicts the approach. Every bulk data writer found goes through a backend path
+(ring, scratch allocator, lock, creation, staging); what is left is under 2 faults a frame, most likely CPU objects. The
 backend's per-frame allocators (the ring and `0x31E30`) must move to upload memory together.
 
 Layer 2 in the same run, with room for alias groups in the plan (`bb068b832`): TRACKER_FRONT 2,658,430 calls and
