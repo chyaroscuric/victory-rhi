@@ -1099,3 +1099,25 @@ nearly full array. The run stopped before the bright prison-yard cut (frame ~3,2
   translation can tell for each pipeline bound with that slot), or the part they write must stay in a default heap
   and be split from the CPU-written constants and tables. Next: name what those 17 functions draw, and find in
   their shaders whether the UAV slot is stored to.
+
+### 14.3 The ring as a global shader variable
+
+- The two slots `0x50CC390` binds come from the global shader-variable registry `0x8E8930(name hash, kind)`: one hash
+  table per kind at `0x75C7268 + kind * 16` (count, entries `{hash, slot word}`; the index is a Murmur3-style
+  finaliser of the hash), filled when the effects are loaded. `0xCC8170` asks for **hash `0x7B09BD38`, kind 0 (a
+  read-only global)** -> `[0x77AE44C]`, and **hash `0x95557B50`, kind 1 (a read-write global)** -> `[0x77AE44E]`.
+  The ring is therefore a named global that every effect declaring it gets bound, readable through the first and
+  writable through the second.
+- The 17 callers of `0x50CC300` draw and dispatch nothing themselves (no draw, dispatch, phase or pipeline call):
+  they are effect-variable setters reached through vtables, in two clusters (`0x1F8D370`..`0x1F8DBF0`,
+  `0x25CF490`..`0x25CF9D0`) plus single ones (`0x9E2950` from `0x56E5740`, `0xB56150` from `0x5CB4080`/`0x435B40`).
+- Why a shader would write it (G): the ring holds the arguments of the ring-address indirect draws and dispatches
+  (`0x248D1B0`, `0x248D500`, `0x248CBE0`, `0x555E800`: offset = pointer - `[0x75DF140]` in `[0x75DF108]`); a culling
+  program filling those arguments through the read-write global is the usual pattern, and would explain the
+  barrier builders `0x36550`/`0x4E3A610` moving the ring's buffer between states.
+- **What decides it is in the shaders, not the executable:** whether any shader that declares the read-write global
+  stores to it. Two ways: (a) in the layer, mark the descriptor of the ring's UAV view `[0x75DF130]` and count, per
+  pipeline, dispatches and draws that bind it while the shader translation reports a store to that register; (b)
+  offline, over the effects' bytecode, find the declaration of the global with hash `0x95557B50` and its stores.
+  Either answers whether the ring must be split into a card-memory part (shader-written: indirect arguments, G) and
+  an upload part (constants and descriptor tables, CPU-written).
