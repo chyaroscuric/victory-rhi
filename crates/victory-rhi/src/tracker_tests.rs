@@ -1,0 +1,770 @@
+//! Tests of the layer 2 model: a fake title (memory as a map of bytes), unit tests of the rules, and the offline check
+//! against vectors made by an interpreter running the title's own instructions.
+
+use super::*;
+use std::collections::HashMap;
+
+/// A fake title: memory as a map of bytes (image offsets are addresses: the base is 0), the writes the model made and
+/// the effects it asked the title for.
+#[derive(Default)]
+pub struct Fake {
+    pub mem: HashMap<usize, u8>,
+    pub wrote: HashMap<usize, u8>,
+    pub effects: Vec<String>,
+    pub overflow_clears: bool,
+}
+
+impl Fake {
+    fn rd(&self, a: usize, n: usize) -> u64 {
+        let mut v = 0u64;
+        for i in (0..n).rev() {
+            let b = self
+                .wrote
+                .get(&(a + i))
+                .or_else(|| self.mem.get(&(a + i)))
+                .copied()
+                .unwrap_or(0);
+            v = v << 8 | u64::from(b);
+        }
+        v
+    }
+    fn wr(&mut self, a: usize, n: usize, v: u64) {
+        for i in 0..n {
+            self.wrote.insert(a + i, (v >> (8 * i)) as u8);
+        }
+    }
+    pub fn put(&mut self, a: usize, bytes: &[u8]) {
+        for (i, b) in bytes.iter().enumerate() {
+            self.mem.insert(a + i, *b);
+        }
+    }
+    pub fn put16(&mut self, a: usize, v: u16) {
+        self.put(a, &v.to_le_bytes());
+    }
+    pub fn put32(&mut self, a: usize, v: u32) {
+        self.put(a, &v.to_le_bytes());
+    }
+    pub fn put64(&mut self, a: usize, v: u64) {
+        self.put(a, &v.to_le_bytes());
+    }
+}
+
+impl Host for Fake {
+    fn r8(&self, a: usize) -> u8 {
+        self.rd(a, 1) as u8
+    }
+    fn r16(&self, a: usize) -> u16 {
+        self.rd(a, 2) as u16
+    }
+    fn r32(&self, a: usize) -> u32 {
+        self.rd(a, 4) as u32
+    }
+    fn r64(&self, a: usize) -> u64 {
+        self.rd(a, 8)
+    }
+    fn w8(&mut self, a: usize, v: u8) {
+        self.wr(a, 1, u64::from(v))
+    }
+    fn w16(&mut self, a: usize, v: u16) {
+        self.wr(a, 2, u64::from(v))
+    }
+    fn w32(&mut self, a: usize, v: u32) {
+        self.wr(a, 4, u64::from(v))
+    }
+    fn w64(&mut self, a: usize, v: u64) {
+        self.wr(a, 8, v)
+    }
+    fn g(&self, off: usize) -> usize {
+        off
+    }
+    fn skip(&mut self) {
+        self.effects.push("skip".into());
+    }
+    fn barrier_overflow(&mut self, fl: Flavor, _ctx: usize, list: usize) {
+        self.effects.push(format!("overflow {:#x}", fl.list_off));
+        if self.overflow_clears {
+            // the title's flush clears the counters (16 bytes at +0x1B1A0 and the dword at +0x1B1B0)
+            for i in 0..4 {
+                self.w32(list + L_GROUP_COUNT + 4 * i, 0);
+            }
+            self.w32(list + 0x1B1B0, 0);
+        }
+    }
+    fn pool_grow(&mut self, _pool: usize, size: u64) -> usize {
+        self.effects.push(format!("pool_grow {size:#x}"));
+        0x7000_0000
+    }
+    fn call_virtual_emit(
+        &mut self,
+        f: usize,
+        _ctx: usize,
+        _tex: usize,
+        old: u32,
+        new: u32,
+        _r: Range,
+    ) {
+        self.effects
+            .push(format!("virtual {f:#x} {old:#x} {new:#x}"));
+    }
+    fn call_alias_member_compute(&mut self, _ctx: usize, member: usize) {
+        self.effects.push(format!("alias_c {member:#x}"));
+    }
+}
+
+// ---- the rules ----
+
+#[test]
+fn normalise_maps_the_shared_ids() {
+    assert_eq!(normalise(1, 3), 1);
+    assert_eq!(normalise(1, 0x104), 0x101);
+    assert_eq!(normalise(0, 3), 2);
+    assert_eq!(normalise(2, 12), 8);
+    assert_eq!(normalise(0, 0x4D), 0x49);
+    for id in [0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 14, 31, 33] {
+        assert_eq!(normalise(1, id), id, "id {id}");
+    }
+}
+
+#[test]
+fn state_words_carry_the_write_flags() {
+    assert_eq!(state_word(0x105, 5), 0x1000_0005);
+    assert_eq!(state_word(0x145, 5), 0x2000_0005);
+    assert_eq!(state_word(0x45, 5), 5);
+    assert_eq!(state_word(0x85, 5), 0x3000_0005);
+    assert_eq!(state_word(0x05, 5), 5);
+}
+
+#[test]
+fn layout_by_usage() {
+    assert_eq!(layout(1, 0), 6);
+    assert_eq!(layout(17, 0), 5);
+    assert_eq!(layout(17, 1), 4);
+    assert_eq!(layout(18, 0), 4);
+    assert_eq!(layout(20, 0), 0x13);
+    assert_eq!(layout(20, 1), 4);
+    assert_eq!(layout(28, 0), 0xFFFF_FFFF);
+    assert_eq!(layout(0, 0), 0);
+    assert_eq!(layout(34, 0), 0);
+}
+
+#[test]
+fn plane_masks() {
+    assert_eq!(
+        plane_mask(Range {
+            w0: 0,
+            w1: 0x21,
+            w2: 0
+        }),
+        1
+    );
+    assert_eq!(
+        plane_mask(Range {
+            w0: 0x10,
+            w1: 0x21,
+            w2: 0
+        }),
+        2
+    );
+    assert_eq!(
+        plane_mask(Range {
+            w0: 0,
+            w1: 0x31,
+            w2: 0
+        }),
+        3
+    );
+}
+
+fn identity(id: u32) -> u32 {
+    if id <= 0x22 { id } else { 0 }
+}
+
+#[test]
+fn the_same_usage_needs_no_barrier_and_a_different_one_does() {
+    for mode in 0..3u8 {
+        for id in [
+            5u32, 6, 7, 9, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+        ] {
+            assert!(
+                !need_barrier(mode, id, id, 1, identity),
+                "mode {mode} id {id}: identical"
+            );
+            assert!(
+                need_barrier(mode, id, id + 1, 1, identity),
+                "mode {mode} id {id}: different"
+            );
+        }
+    }
+    // the shared ids: 3 and 4 have exceptions
+    assert!(!need_barrier(1, 1, 3, 1, identity));
+    assert!(need_barrier(1, 5, 3, 1, identity));
+    assert!(!need_barrier(0, 0xA, 4, 3, identity));
+}
+
+#[test]
+fn the_pool_prediction_matches_the_allocation() {
+    // far from the end: fast
+    assert_eq!(
+        pool_is_fast(0x1000, 0, 0, 0x10000, 0x20),
+        Some((0x1000, 0x20))
+    );
+    // the cursor is aligned up with the base
+    assert_eq!(
+        pool_is_fast(0x1004, 0x10, 0, 0x10000, 0x20),
+        Some((0x1018, 0x34))
+    );
+    // not enough room
+    assert_eq!(pool_is_fast(0x1000, 0xFFF0, 0, 0x10000, 0x40), None);
+    // below the limit: the title's pool wants a new chunk
+    assert_eq!(pool_is_fast(0x1000, 0x10, 0x20, 0x10000, 0x20), None);
+    // a limit past the end of the block: fast
+    assert!(pool_is_fast(0x1000, 0x10, 0x100, 0x10000, 0x20).is_some());
+    // under the limit with room: fast
+    assert!(pool_is_fast(0x1000, 0x10, 0x100000, 0x10000, 0x20).is_some());
+}
+
+// ---- a fake world for the model ----
+
+const CTX: usize = 0x2000_0000;
+const VT: usize = 0x2800_0000;
+const POOL: usize = 0x3000_0000;
+const TABLE: usize = 0x3800_0000;
+
+fn world(class_thunk: usize) -> Fake {
+    let mut f = Fake::default();
+    f.put64(RECORD_TABLE, TABLE as u64);
+    for i in 0..0x23u32 {
+        f.put32(USAGE_STATE + i as usize * 4, i);
+    }
+    f.put64(CTX, VT as u64);
+    f.put64(VT + 0x10, class_thunk as u64);
+    f.put32(CTX + CTX_INDEX, 3);
+    f.put32(CTX + CTX_EPOCH, 7);
+    f.put(CTX + CTX_ENABLE, &[1]);
+    f.put(CTX + CTX_MODE, &[2]);
+    f.put32(CTX + CTX_SLOT, 1);
+    f.put64(CTX + CTX_POOL, POOL as u64);
+    f.put32(CTX + CTX_POOL + 8, 0x10000);
+    f.put32(CTX + CTX_POOL + 0x10, 0x100);
+    f.put64(CTX + CTX_POOL + 0x20, 0);
+    f.put64(CTX + CTX_TAIL_A, (CTX + 0x47A38) as u64);
+    f.put64(CTX + CTX_TAIL_B, (CTX + 0x47A40) as u64);
+    f
+}
+
+/// A texture of `levels` mips and `array` slices of the format class `0x980`; its record with the column of context 3
+/// in the given state and epoch. Returns the texture address and the record's.
+fn texture(
+    f: &mut Fake,
+    n: usize,
+    levels: u8,
+    array: u16,
+    state: u32,
+    epoch: u32,
+) -> (usize, usize) {
+    let tex = 0x4000_0000 + n * 0x200;
+    let rec = 0x5000_0000 + n * 0x2000;
+    let nsub = u16::from(levels) * array;
+    f.put64(TABLE + n * 8, rec as u64);
+    f.put16(tex + 0x12, n as u16 + 1);
+    f.put16(tex + 0x10, 0x980);
+    f.put(tex + 0xE, &[0]);
+    f.put64(tex + 0x20, 0x7000_0000_0000 + n as u64);
+    f.put16(tex + 0x3C, array);
+    f.put(tex + 0x3E, &[2]);
+    f.put(tex + 0x3F, &[1]);
+    f.put(tex + 0x42, &[levels]);
+    f.put16(rec + 0x80, nsub);
+    for s in 0..usize::from(nsub) {
+        let e = rec + 0x84 + (3 * usize::from(nsub) + s) * 8;
+        f.put32(e, state);
+        f.put32(e + 4, epoch);
+    }
+    f.put32(rec + 0x50 + 3 * 4, epoch);
+    (tex, rec)
+}
+
+fn column(f: &Fake, rec: usize, nsub: usize) -> Vec<(u32, u32)> {
+    (0..nsub)
+        .map(|s| {
+            let e = rec + 0x84 + (3 * nsub + s) * 8;
+            (f.r32(e), f.r32(e + 4))
+        })
+        .collect()
+}
+
+#[test]
+fn a_known_texture_with_the_same_usage_changes_nothing() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, rec) = texture(&mut f, 0, 1, 1, 5, 7);
+    front(&mut f, CTX, 0, tex, FULL, 5);
+    assert_eq!(column(&f, rec, 1), vec![(5, 7)]);
+    assert_eq!(f.r32(CTX + LIST_GFX + L_GROUP_COUNT), 0, "no barrier");
+    assert_eq!(
+        f.r64(CTX + CTX_TAIL_A),
+        (CTX + 0x47A38) as u64,
+        "no first-use node"
+    );
+}
+
+#[test]
+fn a_known_texture_with_another_usage_gets_a_texture_barrier() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, rec) = texture(&mut f, 0, 1, 1, 5, 7);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    assert_eq!(
+        column(&f, rec, 1),
+        vec![(6, 7)],
+        "the state moves, the epoch stays"
+    );
+    let l = CTX + LIST_GFX;
+    assert_eq!(f.r32(l + L_GROUP_COUNT), 1);
+    assert_eq!(f.r32(l + L_TEX_COUNT), 1);
+    assert_eq!(f.r32(l + L_GROUPS), 1, "a texture group");
+    assert_eq!(f.r32(l + L_GROUPS + 4), 1);
+    let at = l + L_TEX_BARRIERS + 64;
+    assert_eq!(f.r64(l + L_GROUPS + 8), at as u64);
+    assert_eq!(
+        (f.r32(at), f.r32(at + 4)),
+        (
+            batch2::usage_sync(5, true, false),
+            batch2::usage_sync(6, true, false)
+        )
+    );
+    assert_eq!(
+        (f.r32(at + 16), f.r32(at + 20)),
+        (layout(5, 0), layout(6, 0))
+    );
+    assert_eq!(f.r64(at + 0x18), 0x7000_0000_0000);
+    assert_eq!(
+        f.r32(at + 0x20),
+        0xFFFF_FFFF,
+        "the whole range: a whole-resource barrier"
+    );
+    assert_eq!(f.r32(at + 0x34), 0);
+    assert_eq!(f.r8(CTX + CTX_FLAGS) & 2, 2);
+}
+
+#[test]
+fn an_unknown_texture_gets_a_first_use_node_and_no_barrier() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, rec) = texture(&mut f, 0, 1, 1, 9, 6);
+    f.put32(rec + 0x50 + 3 * 4, 6);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    assert_eq!(column(&f, rec, 1), vec![(6, 7)], "state and epoch set");
+    assert_eq!(
+        f.r32(CTX + LIST_GFX + L_GROUP_COUNT),
+        0,
+        "no barrier: the resolver at list close places it"
+    );
+    // a chain A node of 0x12 bytes: next 0, the texture, the usage in the first 10 bits
+    let node = f.r64(rec + 8) as usize;
+    assert_eq!(node, (POOL + 0x100 + 7) & !7);
+    assert_eq!(f.r64(CTX + 0x47A38), node as u64, "the head slot");
+    assert_eq!(f.r64(CTX + CTX_TAIL_A), node as u64);
+    assert_eq!(f.r64(node), 0);
+    assert_eq!(f.r64(node + 8), tex as u64);
+    assert_eq!(f.r16(node + 0x10) & 0x3FF, 6);
+    assert_eq!(
+        f.r32(rec + 0x50 + 3 * 4),
+        7,
+        "the record's epoch for this context"
+    );
+    assert_eq!(
+        f.r32(CTX + CTX_POOL + 0x10),
+        (node as u32 + 0x12) - POOL as u32
+    );
+    // the same texture again in this list: the node is reused
+    let tail = f.r64(CTX + CTX_TAIL_A);
+    front(&mut f, CTX, 0, tex, FULL, 5);
+    assert_eq!(f.r64(CTX + CTX_TAIL_A), tail, "no new node");
+}
+
+#[test]
+fn the_compute_class_uses_the_compute_list() {
+    let mut f = world(EMIT_COMPUTE_THUNK);
+    let (tex, _) = texture(&mut f, 0, 1, 1, 5, 7);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    assert_eq!(f.r32(CTX + LIST_COMPUTE + L_GROUP_COUNT), 1);
+    assert_eq!(f.r32(CTX + LIST_GFX + L_GROUP_COUNT), 0);
+}
+
+#[test]
+fn a_range_of_subresources_moves_each_known_one() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, rec) = texture(&mut f, 0, 3, 2, 5, 7);
+    // mips 1..2 of slice 1
+    let r = Range {
+        w0: (1 << 5) | 1,
+        w1: (1 << 5) | 2,
+        w2: (3 << 12) | 2,
+    };
+    front(&mut f, CTX, 0, tex, r, 6);
+    let col = column(&f, rec, 6);
+    let moved: Vec<usize> = (0..6).filter(|&i| col[i].0 == 6).collect();
+    assert_eq!(moved, vec![4, 5], "slice 1, mips 1 and 2");
+}
+
+#[test]
+fn a_full_array_flushes_first() {
+    let mut f = world(EMIT_GFX_THUNK);
+    f.overflow_clears = true;
+    let (tex, _) = texture(&mut f, 0, 1, 1, 5, 7);
+    let l = CTX + LIST_GFX;
+    f.put32(l + L_GROUP_COUNT, 1);
+    f.put32(l + L_GROUPS, 1);
+    f.put32(l + L_TEX_COUNT, 0x400);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    assert_eq!(f.effects.len(), 1);
+    assert_eq!(
+        f.r32(l + L_TEX_COUNT),
+        1,
+        "the new barrier is the first of the new array"
+    );
+    assert_eq!(f.r32(l + L_GROUP_COUNT), 1);
+}
+
+#[test]
+fn a_group_of_another_type_starts_a_new_one() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, _) = texture(&mut f, 0, 1, 1, 5, 7);
+    let l = CTX + LIST_GFX;
+    f.put32(l + L_GROUP_COUNT, 1);
+    f.put32(l + L_GROUPS, 2); // a buffer group
+    f.put32(l + L_GROUPS + 4, 3);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    assert_eq!(f.r32(l + L_GROUP_COUNT), 2);
+    assert_eq!(f.r32(l + L_GROUPS + 16), 1);
+    assert_eq!(f.r32(l + L_GROUPS + 4), 3, "the buffer group is left alone");
+}
+
+#[test]
+fn a_context_of_another_class_is_asked_to_emit() {
+    let mut f = world(0xDEAD00);
+    let (tex, rec) = texture(&mut f, 0, 1, 1, 5, 7);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    assert_eq!(f.effects, vec![format!("virtual {:#x} 0x5 0x6", 0xDEAD00)]);
+    assert_eq!(column(&f, rec, 1), vec![(6, 7)]);
+}
+
+#[test]
+fn chain_b_is_recorded_in_mode_2_only() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, rec) = texture(&mut f, 0, 1, 1, 5, 7);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    let node = f.r64(rec + 0x28 + 8) as usize;
+    assert_ne!(node, 0, "mode 2 records the last state");
+    assert_eq!(f.r64(node + 8), tex as u64);
+    assert_eq!(f.r16(node + 0x10) & 0x1FF, 6);
+    let mut g = world(EMIT_GFX_THUNK);
+    g.put(CTX + CTX_MODE, &[1]);
+    let (tex, rec) = texture(&mut g, 0, 1, 1, 5, 7);
+    front(&mut g, CTX, 0, tex, FULL, 6);
+    assert_eq!(g.r64(rec + 0x28 + 8), 0, "mode 1 records nothing");
+}
+
+#[test]
+fn bits_are_packed_ten_and_nine_per_subresource() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let node = POOL + 0x1000;
+    for i in 0..0x30 {
+        f.put(node + i, &[0xFF]);
+    }
+    set_bits_a(&mut f, node, 5, 0x1AB, 0);
+    let bits = f.r64(node + 0x10 + 6);
+    assert_eq!(
+        (bits >> 2) & 0x3FF,
+        0x1AB,
+        "subresource 5 starts at bit 50 of the area"
+    );
+    set_bits_b(&mut f, node, 7, 0x0CD);
+    let bits = f.r64(node + 0x10 + 7);
+    assert_eq!((bits >> 7) & 0x1FF, 0xCD, "subresource 7 starts at bit 63");
+}
+
+// ---- the offline check against the title's own instructions ----
+
+struct Case {
+    name: String,
+    func: String,
+    args: Vec<u64>,
+    ret: Option<u64>,
+    mem: Vec<(usize, Vec<u8>)>,
+    written: Vec<(usize, Vec<u8>)>,
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap())
+        .collect()
+}
+
+fn parse(text: &str) -> Vec<Case> {
+    let hex = |s: &str| u64::from_str_radix(s, 16).unwrap();
+    let mut out = Vec::new();
+    let mut cur: Option<Case> = None;
+    for line in text.lines() {
+        let w: Vec<&str> = line.split(' ').collect();
+        match w[0] {
+            "CASE" => {
+                cur = Some(Case {
+                    name: w[1].to_string(),
+                    func: w[2].to_string(),
+                    args: w[3].split(',').map(hex).collect(),
+                    ret: (w[4] != "-").then(|| hex(w[4])),
+                    mem: vec![],
+                    written: vec![],
+                })
+            }
+            "MEM" => cur
+                .as_mut()
+                .unwrap()
+                .mem
+                .push((hex(w[1]) as usize, unhex(w[2]))),
+            "WRITTEN" => cur
+                .as_mut()
+                .unwrap()
+                .written
+                .push((hex(w[1]) as usize, unhex(w[2]))),
+            "END" => out.push(cur.take().unwrap()),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn range_at(f: &Fake, a: usize) -> Range {
+    Range {
+        w0: f.r16(a),
+        w1: f.r16(a + 2),
+        w2: f.r16(a + 4),
+    }
+}
+
+/// Runs one vector case; the error names the first difference.
+fn run_case(c: &Case) -> Result<(), String> {
+    let mut f = Fake::default();
+    // the image's usage table is the identity for ids 0..=0x22; the title's inline code for the alias members writes
+    // the state `0x1000001C` as a constant, so its read of the table's entry is not in the vector
+    for i in 0..0x23u32 {
+        f.put32(USAGE_STATE + i as usize * 4, i);
+    }
+    for (a, b) in &c.mem {
+        f.put(*a, b);
+    }
+    let a = &c.args;
+    let mut ret = None;
+    match c.func.as_str() {
+        "front" => {
+            let r = range_at(&f, a[3] as usize);
+            front(
+                &mut f,
+                a[0] as usize,
+                a[1] as u8,
+                a[2] as usize,
+                r,
+                a[4] as u16,
+            );
+        }
+        "track" => {
+            let r = range_at(&f, a[3] as usize);
+            ret = Some(u64::from(track(
+                &mut f,
+                a[0] as usize,
+                a[1] as u8,
+                a[2] as usize,
+                r,
+                a[4] as u16,
+                a[5] as u8,
+            )));
+        }
+        "first_use" => {
+            let r = range_at(&f, a[3] as usize);
+            first_use(
+                &mut f,
+                a[0] as usize,
+                a[1] as u8,
+                a[2] as usize,
+                r,
+                a[4] as u16,
+            );
+        }
+        "emit" | "emit_c" => {
+            let r = range_at(&f, a[4] as usize);
+            let fl = if c.func == "emit" { GFX } else { COMPUTE };
+            emit_texture(
+                &mut f,
+                fl,
+                a[0] as usize,
+                a[1] as usize,
+                a[2] as u32,
+                a[3] as u32,
+                r,
+            );
+        }
+        "publish_b" => {
+            let r = range_at(&f, a[2] as usize);
+            publish_b(&mut f, a[0] as usize, a[1] as usize, r, a[3] as u32);
+        }
+        "b_node" => ret = Some(b_node(&mut f, a[0] as usize, a[1] as usize) as u64),
+        "texb" => texture_barrier_from_desc(&mut f, a[0] as usize, a[1] as usize),
+        "layout" => ret = Some(u64::from(layout(a[0] as u16, a[1] as u32))),
+        "norm" => ret = Some(u64::from(normalise(a[0] as u8, a[1] as u32))),
+        "need" => {
+            let table = |id: u32| f.r32(USAGE_STATE + id as usize * 4);
+            ret = Some(u64::from(need_barrier(
+                a[0] as u8,
+                a[2] as u32,
+                a[3] as u32,
+                a[1] as u32,
+                table,
+            )));
+        }
+        other => return Err(format!("unknown function {other}")),
+    }
+    if let (Some(want), Some(got)) = (c.ret, ret) {
+        let mask = match c.func.as_str() {
+            "b_node" => u64::MAX,
+            "layout" | "norm" => 0xFFFF_FFFF,
+            "need" => 0xFF,
+            _ => 1,
+        };
+        if want & mask != got & mask {
+            return Err(format!(
+                "the result differs: the original returned {:#x}, ours {:#x}",
+                want & mask,
+                got & mask
+            ));
+        }
+    }
+    if let Some(e) = f.effects.first() {
+        return Err(format!("an effect the interpreter cannot follow: {e}"));
+    }
+    let mut expected: HashMap<usize, u8> = HashMap::new();
+    for (a, b) in &c.written {
+        for (i, x) in b.iter().enumerate() {
+            expected.insert(a + i, *x);
+        }
+    }
+    let mut addrs: Vec<usize> = expected.keys().chain(f.wrote.keys()).copied().collect();
+    addrs.sort_unstable();
+    addrs.dedup();
+    for a in addrs {
+        let ours = f.wrote.get(&a).copied().or_else(|| f.mem.get(&a).copied());
+        let theirs = expected.get(&a).copied().or_else(|| f.mem.get(&a).copied());
+        if ours != theirs {
+            return Err(format!(
+                "byte {a:#x}: the original left {theirs:x?}, ours {ours:x?} (initial {:x?}, the original wrote it: {}, ours wrote it: {})",
+                f.mem.get(&a),
+                expected.contains_key(&a),
+                f.wrote.contains_key(&a)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// `VICTORY_L2_VECTORS=<file> cargo test -p victory-rhi tracker -- --ignored vectors --nocapture`: every case of a vector
+/// file made by an interpreter running the title's tracker instructions (kept outside the repository: it is derived from
+/// the title) must come out byte for byte, results included.
+#[test]
+#[ignore]
+fn vectors() {
+    let Ok(path) = std::env::var("VICTORY_L2_VECTORS") else {
+        eprintln!("VICTORY_L2_VECTORS is not set");
+        return;
+    };
+    let cases = parse(&std::fs::read_to_string(path).unwrap());
+    let (mut bad, mut per): (usize, HashMap<String, (usize, usize)>) = (0, HashMap::new());
+    for c in &cases {
+        let r = run_case(c);
+        let e = per.entry(c.func.clone()).or_default();
+        e.0 += 1;
+        if let Err(why) = r {
+            e.1 += 1;
+            bad += 1;
+            if bad <= 12 {
+                eprintln!("MISMATCH {} {} args {:x?}: {why}", c.name, c.func, c.args);
+            }
+        }
+    }
+    eprintln!("cases per function (total, mismatches): {per:?}");
+    assert_eq!(bad, 0, "{bad} of {} cases differ", cases.len());
+}
+
+#[test]
+fn a_pool_that_needs_a_new_chunk_is_left_to_the_title() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, rec) = texture(&mut f, 0, 1, 1, 9, 6);
+    f.put32(rec + 0x50 + 3 * 4, 6);
+    // the limit is above the cursor and not above the end of the block: the title's pool takes a new chunk
+    f.put32(CTX + CTX_POOL + 0x20, 0x110);
+    f.put32(CTX + CTX_POOL + 0x10, 0x100);
+    front(&mut f, CTX, 0, tex, FULL, 6);
+    assert!(f.effects[0].starts_with("pool_grow 0x1"), "{:?}", f.effects);
+    // the title's function moved the cursor itself (here: nothing), the model takes the 4 extra bytes back
+    assert_eq!(f.r32(CTX + CTX_POOL + 0x10), 0x100 - 4);
+    assert_eq!(
+        f.r64(rec + 8),
+        0x7000_0000,
+        "the block the title's pool gave"
+    );
+}
+
+#[test]
+fn the_dual_plane_split_makes_one_barrier_or_two() {
+    // a depth-stencil texture (format 0x14, dual-plane bit): plane values that agree give one barrier for both planes,
+    // others one per plane
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, _) = texture(&mut f, 0, 1, 1, 0x15, 7);
+    f.put(tex + 0xE, &[0x40]);
+    f.put(tex + 0x3F, &[0x14]);
+    let r = Range {
+        w0: 0,
+        w1: 0x21,
+        w2: 0x1001,
+    };
+    emit_texture(&mut f, GFX, CTX + LIST_GFX, tex, 0x15, 0x13, r);
+    let l = CTX + LIST_GFX;
+    assert_eq!(
+        f.r32(l + L_TEX_COUNT),
+        2,
+        "usages 0x15 and 0x13 differ between the planes: one barrier per plane"
+    );
+    let (a, b) = (l + L_TEX_BARRIERS + 64, l + L_TEX_BARRIERS + 128);
+    assert_eq!(
+        (f.r32(a + 0x30), f.r32(b + 0x30)),
+        (0, 1),
+        "first plane, second plane"
+    );
+    assert_eq!((f.r32(a + 0x34), f.r32(b + 0x34)), (1, 1));
+    let mut g = world(EMIT_GFX_THUNK);
+    let (tex, _) = texture(&mut g, 0, 1, 1, 0x6, 7);
+    g.put(tex + 0xE, &[0x40]);
+    g.put(tex + 0x3F, &[0x14]);
+    emit_texture(&mut g, GFX, CTX + LIST_GFX, tex, 6, 7, r);
+    assert_eq!(
+        g.r32(l + L_TEX_COUNT),
+        1,
+        "equal values: one barrier for both planes"
+    );
+    assert_eq!(g.r32(l + L_TEX_BARRIERS + 64 + 0x34), 2, "two planes");
+}
+
+#[test]
+fn leaving_the_aliased_state_discards() {
+    let mut f = world(EMIT_GFX_THUNK);
+    let (tex, _) = texture(&mut f, 0, 1, 1, 0x1C, 7);
+    let r = Range {
+        w0: 0,
+        w1: 0x21,
+        w2: 0x1001,
+    };
+    emit_texture(&mut f, GFX, CTX + LIST_GFX, tex, 0x1C, 5, r);
+    let at = CTX + LIST_GFX + L_TEX_BARRIERS + 64;
+    assert_eq!(f.r32(at + 0x38), 1, "discard");
+    let mut g = world(EMIT_GFX_THUNK);
+    let (tex, _) = texture(&mut g, 0, 1, 1, 0x1C, 7);
+    emit_texture(&mut g, GFX, CTX + LIST_GFX, tex, 0x1C, 0x1D, r);
+    assert_eq!(g.r32(at + 0x38), 0, "no discard into 0x1D");
+}

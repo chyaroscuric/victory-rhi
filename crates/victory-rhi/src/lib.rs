@@ -15,8 +15,10 @@ pub mod batch2;
 pub mod batch3;
 pub mod descriptor_flush;
 pub mod layer_descriptors;
+pub mod layer_tracker;
 pub mod shadow;
 pub mod snap;
+pub mod tracker_model;
 pub mod tramp;
 
 use std::sync::atomic::{AtomicBool, AtomicU64};
@@ -169,6 +171,7 @@ pub fn install_hooks(base: usize, size: usize) {
     #[cfg(feature = "diagnostics")]
     victory_gpu::summary::register(log_summary);
     layer_descriptors::install(base, size);
+    layer_tracker::install(base, size);
     if !layer_descriptors::installed() {
         descriptor_flush::install(base, size);
     }
@@ -194,6 +197,9 @@ fn log_summary() {
         tracing::info!("hooks, since the start: {}", parts.join("; "));
     }
     if let Some(line) = layer_descriptors::summary() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = layer_tracker::summary() {
         tracing::info!("{line}");
     }
     if let Some(line) = batch::summary() {

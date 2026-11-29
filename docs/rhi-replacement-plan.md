@@ -213,3 +213,111 @@ something writes 5 records a frame from the start. Added: `0x2478440` is wrapped
 of the main heap are told written once; check samples are now spread over each round's escaped records with their 32
 bytes, the frame line has the escaped records by first dword (layer view, zero, small number, other) and by 4096-record
 bucket, the notifications outside the watched heaps by writer, and the first outside addresses are printed once per MiB.
+
+## Layer 2: texture state tracker
+
+Second whole-layer replacement (rhi-map 8.3, 11.4, 12.3). Switch `VICTORY_LAYER_TRACKER=0|1|check` (default 0: nothing
+changes). Code: `victory-rhi/src/tracker_model.rs` (the model: ports of the title's functions over a `Host` trait),
+`tracker_tests.rs` (its tests and the offline vector check), `layer_tracker.rs` (the live host, the replacements, the
+check mode, the installer).
+
+### What the layer does today, and what changes
+
+Every recorder tells the tracker what a texture is about to be used for (`0x4DBCE00`, 640 callers; `0x4DBD6C0` and
+`0x4DBD700` have 18 more callers that skip the front end, among them the render-target block of `0x32520` and the
+resolver `0x4E3B090`). The tracker keeps, in the texture's record `[0xA943AC0][id - 1]`, a column per context of
+`{state, epoch}` per subresource; a column entry is valid when its epoch is the context's. A valid entry that differs
+from the wanted usage gets a barrier (`0x4DBE690` decides, `0x4DBF3C0` emits); an entry the context has not seen in this
+list gets its first use recorded (chain A, a node from the context's pool) and its state set, without a barrier: the
+title's resolver at list close places it from chain A. Nothing of this reaches the device until the list's barrier
+groups are flushed before a draw, dispatch or render-target bind, as D3D12 enhanced barriers.
+
+With the layer on, the same functions run as Rust over the same bytes. Nothing about the data changes: records, columns,
+epochs, pending-node slots, nodes, pool, chain tails and heads, barrier groups and barriers, and the context flag
+`ctx + 0x24 |= 2` are as the title writes them, so the title's resolver (`0x2A42D0` -> `0x2474F80`, `0x4E3B090`,
+`0x4DA9930`, `0x57300` -> `0x1533190`) is not replaced and works on our data. The step replaces the whole per-call path;
+it is not yet a PC-style tracker (that comes when the resolver and the record lifetime are ours too).
+
+### Sites
+
+Installed together (all or nothing; every site's bytes are checked first, and a failure while patching puts the patched
+sites back): `0x4DBCE00` front end; `0x4DBD6C0` and `0x4DBDA30` the tracker (the same function, two entries);
+`0x4DBD700` first use (chain A node, with `0x4DBD870`/`0x4DBD920`/`0x4DBD9E0` inline); `0x4DBE2F0` and `0x4DBE4B0`
+chain B (`0x4DBE340`, `0x4DBE440`, `0x4DBE5F0` inline); `0x4DBE2C0` and `0x4DBF3C0` the emit on the graphics list;
+`0x4DC0070` the emit on the compute list; `0x4DBFFB0` layout; `0x4DC0050` and `0x99F0` the texture barrier append.
+`0x4DBE1A0` (usage normalise) and `0x4DBE5E0` (chain B node init) are inlined as Rust and not patched (their only callers
+are replaced functions); the range helpers (`0x4DBE170`, `0x4DBE190`, `0x4DBE210`) and the sync/access tables
+(`0x4E3A780`, `0x4E3A820`) are used as the batch 2 models and stay the title's for their other callers. The barrier
+appends of the other kinds (`0x95E0` buffer, `0x97F0` whole-resource texture, and the compute twins `0x9C30`, `0x9E40`,
+`0xA130`) are ported as Rust for the tracker's own use; the title's copies stay for their other callers and write the
+same arrays.
+
+What the model works out itself: the usage normalisation (ids 3, 4, 12, 13), the state words and their write flags, the
+need-a-barrier rule (`0x4DBE690`, with its function-local constants), the layouts, the pool allocation of nodes (the
+fast path), the bit packing of chain A (10 bits per subresource: usage and a flag) and chain B (9 bits), the group and
+barrier arrays (a texture group is type 1, 64-byte barriers at `L + 0x1160 + n * 64`, count `[L + 0x1B1A8]`; a buffer
+group is type 2, 40-byte barriers at `L + 0x11178 + n * 40`, count `[L + 0x1B1AC]`; at most 0x100 groups and 0x400
+barriers of each kind), the dual-plane split (one barrier for both planes when their values agree, else one per
+plane), the discard flag (leaving state `0x1C`), the alias group (a texture leaving `0x1C` moves its members to
+`0x11C`), and the choice by the context's class (the vtable slot `+0x10`: graphics thunk `0x5EB2130`, compute thunk
+`0x5EB2170`). rhi-map 11.4 says the texture barriers start at `L + 0x11160`; the bytes say `L + 0x1160` (`lea rdx,
+[rsi + r9 + 0x11a0]`, fields at `rdx - 0x40`).
+
+### What the title keeps (and the model calls)
+
+The flush of a full barrier array and the ring-pressure handshake that follows it (`0x4E34020` / `0x4DA61A0`, the
+pressure test `0x4E88F60` / `0x4F25D00`, the wait `0x37A50`, the retire `0x56CB0` / `0x56A4940`), the node pool's slow
+path (`0xA370`, a new chunk, lock-free in the title), the compute lists' alias member transition `0x5464120`, and the
+virtual emit of a context class that is neither graphics nor compute. The summary line counts each.
+
+### Check mode
+
+`check` wraps the front end `0x4DBCE00` and the tracker entry `0x4DBD6C0` (the one `0x32520`'s render-target block and
+the resolver use). The title's function runs. Before it, the call's write set is bounded from the state before it and
+copied: this context's pending slot, B slot and epoch of the texture's record, its whole column, the pool struct, the
+chain tails and what they point at, the nodes (the existing ones, and room for the next at the pool's cursor, clamped to
+the pool's end), the context flag, and the tail of the barrier arrays of the list the context's class emits to (counts,
+the last group and room for `2 * nsub + 2` more, the texture and buffer barrier slots after the current counts). After
+the call, ours runs on a scratch copy of those regions (everything else is read live) and the regions are compared with
+what the original left; the result (the tracker's bool) too. A call is skipped (counted) when its write set cannot be
+bounded (an id outside the table, a context of another class, an array full), when ours takes a case it leaves to the
+title (a full array's flush, the pool's slow path, the alias transition of compute lists, a virtual emit), or when it
+writes outside the regions. The first N mismatches are printed with the call's inputs (`VICTORY_SHADOW_LOG=<n>`, default
+8). The wrapped functions call each other; a thread-local flag makes the nested ones plain calls.
+
+### Counters (summary line)
+
+`1`: `layer 2 tracker: <front-end calls>, <tracker calls>, <first uses>, <emits>, <barrier appends>; left to the title:
+<full-array flushes>, <pool slow paths>, <virtual emits>`. `check`: `layer 2 tracker (check): TRACKER_FRONT <calls> calls,
+<n> match, <n> MISMATCH, <n> skipped; TRACKER_TRACK ...`.
+
+### Offline check
+
+`VICTORY_L2_VECTORS=<file> cargo test -p victory-rhi tracker -- --ignored vectors --nocapture` runs every case of a
+vector file made by an interpreter running the title's own instructions (`front`, `track`, `first_use`, the two emits,
+chain B, `need_barrier`, layout, normalise, the barrier description entry): the memory the function read, the bytes it
+wrote, its result. The model must leave the same bytes and return the same. The vector files and the interpreter stay
+outside the repository (derived from the title).
+
+### Run
+
+`VICTORY_LAYER_TRACKER=check` first (the opening and a world run: the step is done when `check` shows no mismatch and a
+small skipped share), then `VICTORY_LAYER_TRACKER=1`, compared with `0` on the benchmark and the frame replay. It can run
+together with `VICTORY_LAYER_DESCRIPTORS` (no site is shared). Leave the shadow batches off for the functions the
+tracker calls (`0x4E3A780`, `0x4E3A820`, `0x4DBE210`, `0x4DBE170`, `0x4DBD8F0`, `0x95E0`): they work, but their logs then
+see fewer calls.
+
+### Layer 2 status (2026-11-29): checked, not ready to be on
+
+- `check` with layer 1 on, the opening: TRACKER_FRONT 2,879,476 calls, 0 mismatches; TRACKER_TRACK 4,207,810 calls,
+  0 mismatches. Skipped: another call on the same context (17,000; the check serialises calls per context), the
+  pool's slow path (about 220; the title's code by design), and **16,134 calls where our model wrote outside the
+  planned regions** (0.4 % of TRACKER_TRACK): those are not compared.
+- Fixed on the way: the pool head at `ctx + 0x121B0 + 0x20` is a chunk-list head other threads change (masked);
+  contexts without a list slot (slot `0xFFFFFFFF`) are judged; alias members' records are read from before the
+  call (they were read after the original had moved them: a check artefact); alias groups up to 1,024 members.
+- **Layer 2 on (`=1`) with layer 1 on:** at the bright prison-yard cut (frame ~13,400) the picture stays white for
+  about 430 frames before it recovers. With layer 2 off, the same cut is white for one capture only. The title's
+  own flash is real; with our tracker its recovery is starved, most likely by a missing or wrong transition in the
+  calls the check could not judge. Next: make the plan cover those calls (print where ours wrote outside the
+  bound), or log every barrier ours emits for the exposure/luminance textures around that cut.
