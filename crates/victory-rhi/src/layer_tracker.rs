@@ -312,6 +312,8 @@ impl Plan {
 struct Overlay {
     regions: Vec<(usize, Vec<u8>)>,
     stray: bool,
+    /// The first write outside the regions (address, bytes), for the report of where ours strays.
+    first_stray: Option<(usize, usize)>,
     /// 0, or the reason (`R_*`) the call is not judged.
     skipped: usize,
 }
@@ -332,7 +334,10 @@ impl Overlay {
     fn write<const N: usize>(&mut self, a: usize, v: [u8; N]) {
         match self.find(a, N) {
             Some((i, o)) => self.regions[i].1[o..o + N].copy_from_slice(&v),
-            None => self.stray = true,
+            None => {
+                self.stray = true;
+                self.first_stray.get_or_insert((a, N));
+            }
         }
     }
 }
@@ -570,6 +575,199 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
     Ok(p)
 }
 
+/// Where a write of ours outside the plan landed, by kind of place (the summary counts each; see `stray_report`).
+const PLACES: usize = 10;
+const PLACE_NAMES: [&str; PLACES] = [
+    "context field",
+    "graphics list",
+    "compute list",
+    "the texture's record",
+    "an alias member's record",
+    "node pool",
+    "past the node pool",
+    "chain tail node",
+    "another texture's record",
+    "elsewhere",
+];
+static PLACE_COUNTS: [[AtomicU64; PLACES]; 2] = [const { [const { AtomicU64::new(0) }; PLACES] }; 2];
+
+/// The size of a render context (`0x5861B40` makes them).
+const CTX_SIZE: usize = 0x47AC0;
+
+/// What an offset into a texture's record is (`nsub` subresources, 12 context columns).
+fn record_field(off: usize, nsub: usize) -> String {
+    match off {
+        0..0x28 => format!("+{off:#x} (pending node, slot {})", off / 8),
+        0x28..0x50 => format!("+{off:#x} (chain B value, slot {})", (off - 0x28) / 8),
+        0x50..0x80 => format!("+{off:#x} (epoch of context {})", (off - 0x50) / 4),
+        0x80..0x84 => format!("+{off:#x} (counts)"),
+        _ => {
+            let e = (off - 0x84) / 8;
+            format!(
+                "+{off:#x} (column {} subresource {} {})",
+                e / nsub.max(1),
+                e % nsub.max(1),
+                if (off - 0x84) % 8 < 4 { "state" } else { "epoch" }
+            )
+        }
+    }
+}
+
+/// What an offset into a list object's barrier arrays is (`l` the list object), or None outside them.
+fn list_field(off: usize, l: usize) -> Option<String> {
+    if !(m::L_GROUPS..m::L_GROUP_COUNT + 16).contains(&off) {
+        return None;
+    }
+    Some(if off >= m::L_GROUP_COUNT {
+        format!("counts +{:#x}", off - m::L_GROUP_COUNT)
+    } else if off >= m::L_BUF_BARRIERS {
+        format!("buffer barrier {} (count {})", (off - m::L_BUF_BARRIERS) / 40, rd::<u32>(l + m::L_BUF_COUNT))
+    } else if off >= m::L_TEX_BARRIERS {
+        format!("texture barrier {} (count {})", (off - m::L_TEX_BARRIERS) / 64, rd::<u32>(l + m::L_TEX_COUNT))
+    } else {
+        format!("group {} (count {})", (off - m::L_GROUPS) / 16, rd::<u32>(l + m::L_GROUP_COUNT))
+    })
+}
+
+/// The kind of place `a` is for a call on `(ctx, tex)`, and where in it. Read from live memory after the original
+/// ran: what locates things (record table, pool base, tails) does not move during a call, except the pool cursor and
+/// the tails, which are named as they are now.
+fn place(a: usize, ctx: usize, tex: usize) -> (usize, String) {
+    let ok = |p: usize| (0x1_0000..0x7FFF_FFFF_FFFF).contains(&p);
+    let b = base();
+    let table = rd::<usize>(b + m::RECORD_TABLE);
+    let count = rd::<u64>(b + 0xA94_3AB8) as usize;
+    let record_of = |t: usize| -> Option<(usize, usize)> {
+        if !ok(t) || !ok(table) {
+            return None;
+        }
+        let id = usize::from(rd::<u16>(t + 0x12));
+        if id == 0 || id > count {
+            return None;
+        }
+        let rec = rd::<usize>(table + (id - 1) * 8);
+        ok(rec).then(|| (rec, usize::from(rd::<u16>(rec + 0x80))))
+    };
+    let within = |a: usize, rec: usize, nsub: usize| a >= rec && a < rec + 0x84 + 12 * nsub * 8;
+    // the texture's own record, then its alias group's members
+    if let Some((rec, nsub)) = record_of(tex) {
+        if within(a, rec, nsub) {
+            return (
+                3,
+                format!("record {}; this context's column is {}", record_field(a - rec, nsub), rd::<u32>(ctx + m::CTX_INDEX)),
+            );
+        }
+    }
+    if ok(tex) && rd::<u8>(tex + 0x10) & 4 == 0 {
+        let mut node = rd::<usize>(tex + 0x30);
+        let mut hops = 0;
+        while ok(node) && hops < 16 && rd::<usize>(node) & 7 != 2 {
+            node = rd::<usize>(node) & !7;
+            hops += 1;
+        }
+        if ok(node) && hops < 16 {
+            let members = (rd::<u32>(node + 0x14) as usize).min(1024);
+            for i in 0..members {
+                let member = rd::<usize>(node + 0x18 + i * 8);
+                if let Some((rec, nsub)) = record_of(member) {
+                    if within(a, rec, nsub) {
+                        return (4, format!("member {i} of {members} (texture {member:#x}) record {}", record_field(a - rec, nsub)));
+                    }
+                }
+            }
+        }
+    }
+    // the context and the list its class emits to
+    if ok(ctx) && a >= ctx && a < ctx + CTX_SIZE {
+        let f = rd::<usize>(rd::<usize>(ctx) + 0x10);
+        let (kind, l) = if f == b + m::EMIT_COMPUTE_THUNK { (2, ctx + m::LIST_COMPUTE) } else { (1, ctx + m::LIST_GFX) };
+        if a >= l {
+            if let Some(what) = list_field(a - l, l) {
+                return (kind, format!("L +{:#x}: {what}", a - l));
+            }
+        }
+        return (0, format!("ctx +{:#x}", a - ctx));
+    }
+    // the node pool and the chains' tail nodes
+    if ok(ctx) {
+        let pool = ctx + m::CTX_POOL;
+        let (pbase, size, cursor) =
+            (rd::<u64>(pool) as usize, rd::<u32>(pool + 8) as usize, rd::<u32>(pool + 0x10) as usize);
+        if ok(pbase) && a >= pbase && a < pbase + size {
+            return (5, format!("pool +{:#x} (cursor +{cursor:#x}, size {size:#x})", a - pbase));
+        }
+        if ok(pbase) && a >= pbase + size && a < pbase + size + 0x1_0000 {
+            return (6, format!("pool +{:#x}, past its end {size:#x} (cursor +{cursor:#x})", a - pbase));
+        }
+        for (name, tail) in [("A", m::CTX_TAIL_A), ("B", m::CTX_TAIL_B)] {
+            let t = rd::<usize>(ctx + tail);
+            if ok(t) && a >= t && a < t + 0x400 {
+                return (7, format!("chain {name} tail +{:#x}", a - t));
+            }
+        }
+    }
+    // another texture's record (a bounded scan of the table)
+    if ok(table) {
+        for id in 1..=count.min(1 << 16) {
+            let rec = rd::<usize>(table + (id - 1) * 8);
+            if ok(rec) {
+                let nsub = usize::from(rd::<u16>(rec + 0x80));
+                if within(a, rec, nsub) {
+                    return (8, format!("record of id {id} {}", record_field(a - rec, nsub)));
+                }
+            }
+        }
+    }
+    (9, format!("{a:#x} (ctx {ctx:#x}, tex {tex:#x})"))
+}
+
+/// A call of ours wrote outside the plan: count where, and print the first few with the plan beside it
+/// (`VICTORY_L2_STRAY_LOG=<n>`, default 24).
+fn stray_report(
+    name: &str,
+    at: usize,
+    len: usize,
+    ctx: usize,
+    tex: usize,
+    plan: &Plan,
+    inputs: impl FnOnce() -> String,
+) {
+    let (kind, what) = place(at, ctx, tex);
+    let f = usize::from(name == "TRACKER_TRACK");
+    PLACE_COUNTS[f][kind].fetch_add(1, Relaxed);
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("VICTORY_L2_STRAY_LOG").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(24)
+    });
+    if SHOWN.fetch_add(1, Relaxed) >= limit {
+        return;
+    }
+    let planned: Vec<String> = plan
+        .regions
+        .iter()
+        .map(|&(a, n)| format!("{} ({n:#x} bytes)", place(a, ctx, tex).1))
+        .collect();
+    eprintln!(
+        "VIctory: layer 2 check: {name}: ours wrote {len} bytes outside the plan, at {} ({what}); call: {}; planned: {}",
+        PLACE_NAMES[kind],
+        inputs(),
+        planned.join(", ")
+    );
+}
+
+/// The places ours strayed to, for the summary (`f`: 0 the front end, 1 the tracker).
+#[cfg(feature = "diagnostics")]
+fn stray_line(f: usize) -> String {
+    let parts: Vec<String> = (0..PLACES)
+        .filter_map(|k| {
+            let n = PLACE_COUNTS[f][k].load(Relaxed);
+            (n > 0).then(|| format!("{} {n}", PLACE_NAMES[k]))
+        })
+        .collect();
+    if parts.is_empty() { "none".into() } else { parts.join(", ") }
+}
+
 fn hexs(b: &[u8]) -> String {
     b.iter().take(48).map(|x| format!("{x:02x}")).collect()
 }
@@ -725,11 +923,15 @@ fn checked<R: Copy + PartialEq + std::fmt::Debug>(
     let mut ov = Overlay {
         regions: before,
         stray: false,
+        first_stray: None,
         skipped: 0,
     };
     let ours = model(&mut ov);
     if ov.stray || ov.skipped != 0 {
         skipped(stats, if ov.stray { R_STRAY } else { ov.skipped });
+        if let Some((at, len)) = ov.first_stray {
+            stray_report(stats.name, at, len, ctx_tex.0, ctx_tex.1, &plan, inputs);
+        }
         return result;
     }
     let verdict = (|| {
@@ -1093,11 +1295,13 @@ pub(super) fn summary() -> Option<String> {
             get(S_VIRTUAL)
         )),
         2 => Some(format!(
-            "layer 2 tracker (check): {} [skipped: {}]; {} [skipped: {}]",
+            "layer 2 tracker (check): {} [skipped: {}; ours outside the plan at: {}]; {} [skipped: {}; ours outside the plan at: {}]",
             FRONT.stats.line(),
             skip_line(0),
+            stray_line(0),
             TRACK.stats.line(),
-            skip_line(1)
+            skip_line(1),
+            stray_line(1)
         )),
         _ => None,
     }
@@ -1153,6 +1357,7 @@ mod tests {
         let mut ov = Overlay {
             regions: vec![(at + 2, vec![0xFF, 0xEE, 0xDD, 0xCC])],
             stray: false,
+            first_stray: None,
             skipped: 0,
         };
         assert_eq!(ov.r8(at), 0x11, "live memory outside the regions");
@@ -1165,6 +1370,19 @@ mod tests {
         ov.w8(at + 8, 1);
         assert!(ov.stray, "a write outside the regions is noticed");
         assert_eq!(live[8], 0x99);
+        ov.w16(at, 2);
+        assert_eq!(ov.first_stray, Some((at + 8, 1)), "the first stray write is kept");
+    }
+
+    #[test]
+    fn stray_places_in_a_record_are_named() {
+        assert_eq!(record_field(0x10, 4), "+0x10 (pending node, slot 2)");
+        assert_eq!(record_field(0x30, 4), "+0x30 (chain B value, slot 1)");
+        assert_eq!(record_field(0x58, 4), "+0x58 (epoch of context 2)");
+        // column 1, subresource 2 of 4: entry 6, its epoch half
+        assert_eq!(record_field(0x84 + 6 * 8 + 4, 4), "+0xb8 (column 1 subresource 2 epoch)");
+        assert_eq!(record_field(0x84, 1), "+0x84 (column 0 subresource 0 state)");
+        assert!(list_field(0x10, 0).is_none(), "before the groups");
     }
 
     /// An arena standing in for the title's image and heap: `base + offset` addresses inside one allocation.

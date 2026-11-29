@@ -321,3 +321,11 @@ see fewer calls.
   own flash is real; with our tracker its recovery is starved, most likely by a missing or wrong transition in the
   calls the check could not judge. Next: make the plan cover those calls (print where ours wrote outside the
   bound), or log every barrier ours emits for the exposure/luminance textures around that cut.
+- **Where ours writes outside the plan (2026-11-29, not run yet):** check mode now keeps the first write of ours that
+  falls outside the planned regions and names the place: a context field (offset), the list's groups, texture or
+  buffer barriers (index against the count), the texture's record or an alias member's (pending slot, chain B value,
+  a context's epoch, or column and subresource), the node pool or past its end, a chain's tail node, another
+  texture's record (found through the id table), or elsewhere. The first 24 are printed with the call's inputs and the
+  planned regions named the same way (`VICTORY_L2_STRAY_LOG=<n>`); the summary adds `ours outside the plan at:` with a
+  count per kind for each function. The next run of `check` says which regions the plan lacks; once they are added
+  those calls are compared like the others.
