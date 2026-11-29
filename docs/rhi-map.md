@@ -535,7 +535,7 @@ world, per frame:
 
 ## 10. Batch 3: the descriptor subsystem as a replacement has to reproduce it
 
-Written from the disassembly while adding shadow batch 3 (`hooks/batch3.rs`); the models were checked against the
+Written from the disassembly while adding shadow batch 3 (`victory-rhi/src/batch3.rs`); the models were checked against the
 title's own instructions run in an interpreter (760 random cases, 0 differences; vector files stay outside the repository).
 
 ### 10.1 Corrections to sections 6, 8 and 9

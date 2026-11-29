@@ -2,7 +2,7 @@
 //! "Layer 1: descriptors").
 //!
 //! Every function of the title that writes a descriptor record goes through our code, which tells the layer's heap
-//! sync which records it wrote ([`crate::descriptor::notify`]). The sites are installed together or not at all: every
+//! sync which records it wrote ([`victory_gpu::descriptor::notify`]). The sites are installed together or not at all: every
 //! site's bytes are checked first (and the movable start of each wrapped one planned), and when any fails nothing is
 //! patched; a failure while patching puts the original bytes back.
 //!
@@ -16,7 +16,7 @@
 use super::shadow::{self, Shadow};
 use super::tramp::{self, Jump, ShadowSite};
 use super::{Mode, Site, batch, batch2, batch3, check_bytes, descriptor_flush};
-use crate::descriptor::notify;
+use victory_gpu::descriptor::notify;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 
 const DEVICE: usize = 0x875_9D00;
@@ -37,6 +37,7 @@ pub(super) fn installed() -> bool {
 }
 
 /// The summary line figures (none when the layer is not installed).
+#[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     installed().then(|| {
         format!(
@@ -331,7 +332,7 @@ extern "win64" fn w_init() -> u64 {
     if start != 0 && size != 0 && size < (1 << 31) {
         notify::written_at(12, start, size);
         // Past regions A and B the ring keeps the write watch.
-        crate::descriptor::split_main_heap(start as u64, size as u64);
+        victory_gpu::descriptor::split_main_heap(start as u64, size as u64);
     }
     ok
 }
@@ -534,7 +535,7 @@ pub(super) fn install(base: usize, size: usize) {
         eprintln!("VIctory: layer 1 (descriptors) not installed, the sites patched were put back: {why}");
         return;
     }
-    notify::MODE.store(if mode == Mode::Check { 2 } else { 1 }, SeqCst);
+    notify::enable(mode == Mode::Check);
     INSTALLED.store(true, Relaxed);
     eprintln!(
         "VIctory: VICTORY_LAYER_DESCRIPTORS={}: {} functions replaced and {} wrapped; {}",

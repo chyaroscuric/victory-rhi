@@ -10,7 +10,7 @@
 //! table copies and `0x4ECC940` / `0x343E80` (the XG layout; large and calls `XGSuggestSwizzleMode`), the small
 //! format table lookup `0x4D9F3C0` (its first instructions are a relative jump: no room for a stub).
 
-use super::calllog::{self, Call};
+use victory_gpu::calllog::{self, Call};
 use super::shadow::{self, FLUSH_VISIBLE, Shadow, base};
 use super::tramp::{Jump, ShadowSite};
 use super::{Site, descriptor_flush};
@@ -236,6 +236,7 @@ pub(super) fn install(base: usize, size: usize) {
 }
 
 /// The shadow summary: one line of per-function figures (none when nothing is installed).
+#[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     let parts: Vec<String> =
         all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed)).map(|(s, _)| s.stats.line()).collect();

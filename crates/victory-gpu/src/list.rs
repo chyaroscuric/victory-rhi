@@ -1642,7 +1642,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 };
 
 extern "system" fn set_pipeline(this: This, pipeline: This) {
-    crate::note_list!(crate::hooks::calllog::ls::SET_PIPELINE, this, pipeline);
+    crate::note_list!(crate::calllog::ls::SET_PIPELINE, this, pipeline);
 
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
@@ -1754,7 +1754,7 @@ extern "system" fn logged0<const SLOT: u16>(this: This) {
 }
 /// `SetShadingRate(base rate, combiners)`: ignored; the shadow log names it with its base rate.
 extern "system" fn shading_rate(this: This, rate: u32) {
-    crate::note_list!(crate::hooks::calllog::ls::SHADING_RATE, this, rate);
+    crate::note_list!(crate::calllog::ls::SHADING_RATE, this, rate);
 }
 
 /// The title's draw state (decision 0007, step 3), kept for its draws or
@@ -1762,7 +1762,7 @@ extern "system" fn shading_rate(this: This, rate: u32) {
 #[cfg(windows)]
 mod state {
     use super::{This, with_binding, with_state};
-    use crate::hooks::calllog::ls;
+    use crate::calllog::ls;
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -1794,7 +1794,7 @@ mod state {
         with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        crate::hooks::calllog::note_list_bytes(ls::BLEND_FACTOR, this as u64, &[], factor.cast(), 16);
+        crate::calllog::note_list_bytes(ls::BLEND_FACTOR, this as u64, &[], factor.cast(), 16);
 
         with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
@@ -1845,7 +1845,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        crate::hooks::calllog::note_list_bytes(ls::COMPUTE_CONSTANTS, this as u64, &[u64::from(slot), u64::from(count), u64::from(offset)], values.cast(), count as usize * 4);
+        crate::calllog::note_list_bytes(ls::COMPUTE_CONSTANTS, this as u64, &[u64::from(slot), u64::from(count), u64::from(offset)], values.cast(), count as usize * 4);
         with_binding(this, |s| s.set_constants(true, slot, items(values, count), offset));
     }
     pub(super) extern "system" fn graphics_constants(
@@ -1855,7 +1855,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        crate::hooks::calllog::note_list_bytes(ls::GRAPHICS_CONSTANTS, this as u64, &[u64::from(slot), u64::from(count), u64::from(offset)], values.cast(), count as usize * 4);
+        crate::calllog::note_list_bytes(ls::GRAPHICS_CONSTANTS, this as u64, &[u64::from(slot), u64::from(count), u64::from(offset)], values.cast(), count as usize * 4);
         with_binding(this, |s| s.set_constants(false, slot, items(values, count), offset));
     }
     /// Root constant buffer, shader resource and unordered access views.
@@ -1874,7 +1874,7 @@ mod state {
         with_binding(this, |s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
-        crate::hooks::calllog::note_list_bytes(ls::INDEX_BUFFER, this as u64, &[], view.cast(), 16);
+        crate::calllog::note_list_bytes(ls::INDEX_BUFFER, this as u64, &[], view.cast(), 16);
 
         // SAFETY: the title passes a view or null.
         with_binding(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
@@ -1885,7 +1885,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        crate::hooks::calllog::note_list_bytes(ls::VERTEX_BUFFERS, this as u64, &[u64::from(start), u64::from(count)], views.cast(), count as usize * 16);
+        crate::calllog::note_list_bytes(ls::VERTEX_BUFFERS, this as u64, &[u64::from(start), u64::from(count)], views.cast(), count as usize * 16);
         with_binding(this, |s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
@@ -2039,7 +2039,7 @@ extern "system" fn execute_indirect(
     count: This,
     count_offset: u64,
 ) {
-    crate::note_list!(crate::hooks::calllog::ls::EXECUTE_INDIRECT, this, signature, max, arguments, offset, count, count_offset);
+    crate::note_list!(crate::calllog::ls::EXECUTE_INDIRECT, this, signature, max, arguments, offset, count, count_offset);
     count_draw();
     let Some((stride, args)) = crate::signature::layout(signature) else {
         return;
@@ -2276,11 +2276,11 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .push((this as usize, wait));
 }
 extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    crate::note_list!(crate::hooks::calllog::ls::WAIT32, this, address, comparison, reference);
+    crate::note_list!(crate::calllog::ls::WAIT32, this, address, comparison, reference);
     wait_for(this, address, comparison, reference, false);
 }
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    crate::note_list!(crate::hooks::calllog::ls::WAIT64, this, address, comparison, reference);
+    crate::note_list!(crate::calllog::ls::WAIT64, this, address, comparison, reference);
     wait_for(this, address, comparison, reference, true);
 }
 
@@ -2290,7 +2290,7 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 /// first, so only their ordering matters: one barrier on every shader
 /// write (the title's buffer barriers order compute passes).
 extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    crate::hooks::calllog::note_barrier_groups(this as u64, count, _groups);
+    crate::calllog::note_barrier_groups(this as u64, count, _groups);
     // Diagnostics: counted, and left out under `VICTORY_BARRIER_TEST=groups`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if count > 0 {
@@ -2318,12 +2318,12 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
 extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
-    crate::note_list!(crate::hooks::calllog::ls::WRITE32, this, address, value, _flush, _flags);
+    crate::note_list!(crate::calllog::ls::WRITE32, this, address, value, _flush, _flags);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
 extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
-    crate::note_list!(crate::hooks::calllog::ls::WRITE64, this, address, value, _flush, flags);
+    crate::note_list!(crate::calllog::ls::WRITE64, this, address, value, _flush, flags);
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {

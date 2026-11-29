@@ -17,6 +17,12 @@ use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering::*
 /// 0: layer off, 1: on (the map replaces the watch), 2: check (both, compared).
 pub(crate) static MODE: AtomicU8 = AtomicU8::new(0);
 
+/// Turns the notification map on: `check` keeps the write watch beside it and compares (`VICTORY_LAYER_DESCRIPTORS=check`),
+/// otherwise the map replaces the watch. Called once, before the title runs.
+pub fn enable(check: bool) {
+    MODE.store(if check { 2 } else { 1 }, SeqCst);
+}
+
 pub(crate) fn active() -> bool {
     MODE.load(Relaxed) != 0
 }
@@ -199,7 +205,7 @@ pub(crate) fn written(addr: usize, len: usize) {
 }
 
 /// As [`written`], from the hooked writer `site` (an index of [`SITES`]).
-pub(crate) fn written_at(site: usize, addr: usize, len: usize) {
+pub fn written_at(site: usize, addr: usize, len: usize) {
     COUNTS[N_CALLS].fetch_add(1, Relaxed);
     match find(addr) {
         Some(n) => {

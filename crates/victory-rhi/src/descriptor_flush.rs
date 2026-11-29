@@ -39,11 +39,13 @@ pub(super) fn set_base(base: usize) {
     BASE.store(base, Relaxed);
 }
 
+#[cfg(feature = "diagnostics")]
 pub(super) fn all() -> [&'static Counters; 1] {
     [&COUNTERS]
 }
 
 /// Extra figures for the summary: the two kinds of call, and (check) types the original never passes.
+#[cfg(feature = "diagnostics")]
 pub(super) fn describe(c: &Counters) -> String {
     format!(
         " ({} type 0, {} copies, {} with a type above 1)",
@@ -73,8 +75,8 @@ type CopySimple = unsafe extern "win64" fn(device: usize, count: u32, dest: usiz
 pub extern "win64" fn descriptor_flush(ptr: usize, ty: u32) {
     COUNTERS.calls.fetch_add(1, Relaxed);
     // A shadowed function of the title that is running calls this: the flush shows in its log.
-    if super::calllog::active() {
-        super::calllog::push(super::calllog::Call::new(super::calllog::FLUSH, [u64::from(ty), 0, 0, 0], ptr as u64, None));
+    if victory_gpu::calllog::active() {
+        victory_gpu::calllog::push(victory_gpu::calllog::Call::new(victory_gpu::calllog::FLUSH, [u64::from(ty), 0, 0, 0], ptr as u64, None));
     }
     if ty == 0 {
         COUNTERS.extra[0].fetch_add(1, Relaxed);

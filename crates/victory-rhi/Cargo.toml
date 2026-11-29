@@ -1,0 +1,19 @@
+[package]
+name = "victory-rhi"
+description = "The title's renderer backend: replacements for its functions (RVAs, byte checks, models), installed over the layer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+victory-gpu.workspace = true
+tracing.workspace = true
+
+[features]
+# The census of the title's calls on the layer and the hooks' summary lines (forwarded from the app).
+diagnostics = ["victory-gpu/diagnostics"]
+
+[lints]
+workspace = true

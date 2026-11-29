@@ -22,7 +22,8 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
 
 ## Step 0: the hook framework
 
-- **Where:** `crates/victory-gpu/src/hooks/` for the replacements (they need the layer's objects), installed from
+- **Where:** the crate `crates/victory-rhi/` (title-specific: RVAs, byte checks, models; depends on `victory-gpu`, never the
+  reverse; see its README) for the replacements, installed by `victory_rhi::install_hooks` from
   `apps/victory/src/run.rs` after the image is mapped and before the title runs (where `visual::install` and
   `render_scale::install` run today).
 - **Kinds of hooks:**
@@ -43,11 +44,11 @@ original before it is trusted. Nothing is rewritten in one go; at every step the
   open (the layer's device methods for views, samplers and descriptor copies append what they were called with, then
   work as always), runs our model on the same inputs into a second log, and compares; a mismatch is printed (first 8
   per function, `VICTORY_SHADOW_LOG=<n>`), then counted. `VICTORY_HOOK_<NAME>=check` per function,
-  `VICTORY_HOOK_SHADOW_ALL=1` for the whole batch (`hooks/batch.rs`); the summary has a `shadow, since the start:` line
+  `VICTORY_HOOK_SHADOW_ALL=1` for the whole batch (`victory-rhi/src/batch.rs`); the summary has a `shadow, since the start:` line
   with calls, matches, mismatches and skipped cases per function. Functions that pop free lists or write shared state
   are shadowed by taking their result (the handle) as an input.
-  Batch 2 (`hooks/batch2.rs`) adds *snapshot shadowing* (`hooks/snap.rs`): the regions a function writes are copied before
-  the call and compared with what ours expects. Batch 3 (`hooks/batch3.rs`) adds the *list-call log* (the layer's
+  Batch 2 (`victory-rhi/src/batch2.rs`) adds *snapshot shadowing* (`victory-rhi/src/snap.rs`): the regions a function writes are copied before
+  the call and compared with what ours expects. Batch 3 (`victory-rhi/src/batch3.rs`) adds the *list-call log* (the layer's
   command-list methods note slot, list and arguments, with the contents of constants, views and barrier groups) next to the
   device log, and models that read the memory they write through the snapshot (`Mem`) so that a model can call another model
   (a dispatch wrapper flushes first). `VICTORY_HOOK_SHADOW_ALL=1` turns on all three batches; the summary has `shadow`,
@@ -124,7 +125,7 @@ upscale already is: FSR 4 → a stretch, or DLSS). Candidates come from the thir
 ## Layer 1: descriptors
 
 First whole-layer replacement (rhi-map 6.1, 8, 10, 11.1, 12.1). Switch `VICTORY_LAYER_DESCRIPTORS=0|1|check`
-(default 0: nothing changes). Code: `hooks/layer_descriptors.rs` (sites, free lists, writers),
+(default 0: nothing changes). Code: `victory-rhi/src/layer_descriptors.rs` (sites, free lists, writers),
 `descriptor/notify.rs` (notification maps, check), `descriptor.rs` `sync_heaps` (the consumer).
 
 ### What the layer does today, and what changes

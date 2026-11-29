@@ -14,7 +14,7 @@
 //! where the original does (a ring bump, a node's count), ours only computes what the new value must be and compares.
 //! A function whose write set is not bounded by what the wrapper can name before the call is not a candidate.
 
-use super::calllog::{self, Call};
+use victory_gpu::calllog::{self, Call};
 use super::shadow::Stats;
 use std::fmt::Debug;
 use std::sync::atomic::Ordering::Relaxed;

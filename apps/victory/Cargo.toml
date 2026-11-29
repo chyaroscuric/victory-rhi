@@ -12,6 +12,7 @@ victory-core.workspace = true
 victory-pe.workspace = true
 victory-loader.workspace = true
 victory-hle.workspace = true
+victory-rhi.workspace = true
 victory-shader = { workspace = true, features = ["host"] }
 victory-game.workspace = true
 victory-formats.workspace = true
@@ -28,6 +29,7 @@ diagnostics = [
     "victory-core/diagnostics",
     "victory-hle/diagnostics",
     "victory-loader/diagnostics",
+    "victory-rhi/diagnostics",
     "victory-shader/diagnostics",
 ]
 

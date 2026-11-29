@@ -594,7 +594,7 @@ static TABLES: [OnceLock<usize>; 4] = [const { OnceLock::new() }; 4];
 
 /// Switches the census on when `VICTORY_CALL_CENSUS=1`: remembers the title's image and puts the stubs into the
 /// device's table. Called before the title runs.
-pub(crate) fn init(base: usize, size: usize) {
+pub fn init(base: usize, size: usize) {
     if !std::env::var_os("VICTORY_CALL_CENSUS").is_some_and(|v| v == "1") {
         return;
     }

@@ -3096,7 +3096,7 @@ pub(crate) extern "system" fn create_committed3(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    crate::hooks::calllog::note2(crate::hooks::calllog::CREATE_COMMITTED3, [u64::from(heap_flags), u64::from(_layout), u64::from(_castable_count)], 0, heap.cast(), size_of::<HeapProperties>(), desc.cast(), size_of::<ResourceDesc>());
+    crate::calllog::note2(crate::calllog::CREATE_COMMITTED3, [u64::from(heap_flags), u64::from(_layout), u64::from(_castable_count)], 0, heap.cast(), size_of::<HeapProperties>(), desc.cast(), size_of::<ResourceDesc>());
     const COMMON: u32 = 0;
     create_committed(this, heap, heap_flags, desc, COMMON, clear, iid, out)
 }
@@ -3155,7 +3155,7 @@ pub(crate) extern "system" fn create_at_address(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
-    crate::hooks::calllog::note(crate::hooks::calllog::CREATE_AT_ADDRESS, [address, u64::from(layout), 0, 0], 0, desc.cast(), size_of::<ResourceDesc>());
+    crate::calllog::note(crate::calllog::CREATE_AT_ADDRESS, [address, u64::from(layout), 0, 0], 0, desc.cast(), size_of::<ResourceDesc>());
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -3761,7 +3761,7 @@ mod tests {
 
     #[test]
     fn resource_creation_is_noted_for_the_shadow_log() {
-        use crate::hooks::calllog;
+        use crate::calllog;
         calllog::ANY.store(true, std::sync::atomic::Ordering::Relaxed);
         let desc = buffer(0x1_0000);
         let memory = vec![0u8; 0x1_0000];

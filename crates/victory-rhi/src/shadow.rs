@@ -6,7 +6,7 @@
 //! each function, with inputs and both logs), then only counted. `VICTORY_HOOK_SHADOW_ALL=1` turns `check` on for the
 //! whole batch; a function's own switch (`0`, `check`) still decides for that function when it is set.
 
-use super::calllog::{self, Call};
+use victory_gpu::calllog::{self, Call};
 use super::tramp::{self, ShadowSite};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 

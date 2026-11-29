@@ -18,14 +18,14 @@
 #[cfg(windows)]
 mod ahead;
 #[cfg(windows)]
-pub mod hooks;
+pub mod calllog;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod alloccensus;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(all(windows, feature = "diagnostics"))]
-mod census;
+pub mod census;
 #[cfg(windows)]
 mod compose;
 pub mod console;
@@ -87,6 +87,8 @@ mod safecopy;
 mod sampler;
 #[cfg(windows)]
 pub mod shader_cache;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod summary;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

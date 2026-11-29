@@ -108,8 +108,8 @@ pub fn note_list_slow(offset: u16, this: u64, scalars: &[u64], blob: &[u8]) {
 #[macro_export]
 macro_rules! note_list {
     ($slot:expr, $this:expr $(, $a:expr)* $(,)?) => {
-        if $crate::hooks::calllog::ANY.load(::std::sync::atomic::Ordering::Relaxed) {
-            $crate::hooks::calllog::note_list_slow($slot, $this as usize as u64, &[$($a as u64),*], &[]);
+        if $crate::calllog::ANY.load(::std::sync::atomic::Ordering::Relaxed) {
+            $crate::calllog::note_list_slow($slot, $this as usize as u64, &[$($a as u64),*], &[]);
         }
     };
 }

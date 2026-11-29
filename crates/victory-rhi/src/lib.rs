@@ -1,4 +1,4 @@
-//! Replacements for functions of the title's renderer backend, one function and one switch each
+//! `victory-rhi`: replacements for functions of the title's renderer backend, one function and one switch each
 //! (`docs/rhi-replacement-plan.md`).
 //!
 //! `VICTORY_HOOK_<NAME>` is `0` (default: the title's code is left alone), `1` (ours runs) or `check` (ours runs,
@@ -8,17 +8,20 @@
 //! its address; another build, or bytes already changed, leaves the function alone and says so. The first 12 bytes
 //! of a replaced function become `mov rax, imm64; jmp rax`. The installer runs before any title code does.
 
+#![cfg(windows)]
+
 pub mod batch;
 pub mod batch2;
 pub mod batch3;
-pub mod calllog;
 pub mod descriptor_flush;
 pub mod layer_descriptors;
 pub mod shadow;
 pub mod snap;
 pub mod tramp;
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64};
+#[cfg(feature = "diagnostics")]
+use std::sync::atomic::Ordering::Relaxed;
 
 unsafe extern "system" {
     fn VirtualProtect(addr: *mut u8, size: usize, protect: u32, old: *mut u32) -> i32;
@@ -162,7 +165,9 @@ pub fn install(base: usize, size: usize, site: &Site, target: usize, kind: Kind)
 /// Installs every hook whose switch is on. Called once, before the title runs.
 pub fn install_hooks(base: usize, size: usize) {
     #[cfg(feature = "diagnostics")]
-    crate::census::init(base, size);
+    victory_gpu::census::init(base, size);
+    #[cfg(feature = "diagnostics")]
+    victory_gpu::summary::register(log_summary);
     layer_descriptors::install(base, size);
     if !layer_descriptors::installed() {
         descriptor_flush::install(base, size);
@@ -172,8 +177,10 @@ pub fn install_hooks(base: usize, size: usize) {
     batch3::install(base, size);
 }
 
-/// The summary line of the hooks that are installed (one INFO line; nothing when none is).
-pub(crate) fn log_summary() {
+/// The summary line of the hooks that are installed (one INFO line; nothing when none is). Registered with
+/// `victory_gpu::summary` at install; the periodic log calls it.
+#[cfg(feature = "diagnostics")]
+fn log_summary() {
     let mut parts = Vec::new();
     for c in descriptor_flush::all() {
         if !c.installed.load(Relaxed) {

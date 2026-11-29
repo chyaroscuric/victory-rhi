@@ -30,10 +30,6 @@ pub use victory_gpu::streamline;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 
-/// Replacements for functions of the title's renderer backend (`VICTORY_HOOK_<NAME>`).
-#[cfg(windows)]
-pub use victory_gpu::hooks;
-
 #[cfg(windows)]
 pub use victory_gpu::pipeline::known as known_pipelines;
 

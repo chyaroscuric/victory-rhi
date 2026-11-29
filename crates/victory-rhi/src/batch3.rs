@@ -27,7 +27,7 @@
 use super::Site;
 use super::batch::remap;
 use super::batch2::{usage_access, usage_sync};
-use super::calllog::{self, Call, ls};
+use victory_gpu::calllog::{self, Call, ls};
 use super::shadow::{self, Shadow, base};
 use super::snap::{self, Expect};
 use super::tramp::{Jump, ShadowSite};
@@ -386,6 +386,7 @@ pub(super) fn install(base: usize, size: usize) {
 }
 
 /// The shadow summary of this batch: one line of per-function figures (none when nothing is installed).
+#[cfg(feature = "diagnostics")]
 pub(super) fn summary() -> Option<String> {
     let parts: Vec<String> =
         all().iter().filter(|(s, _)| s.stats.installed.load(Relaxed)).map(|(s, _)| s.stats.line()).collect();
