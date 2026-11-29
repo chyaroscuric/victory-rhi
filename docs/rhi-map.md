@@ -5,7 +5,7 @@ find engine functions where a hook of the layer could replace a unified-memory (
 does. All addresses are RVAs (relative to the preferred base `0x140000000`). This file holds addresses and
 descriptions only, no code or data of the title.
 
-Status: four passes (2026-11-28). Sections 6, 7 and 8 hold the second, third and fourth, and correct earlier ones where they differ.
+Status: seven passes (2026-11-28 to 11-29). Sections 6, 7, 8, 11, 12 and 13 hold the second to the seventh, and correct earlier ones where they differ.
 
 ## 1. Why: the layer's costs come from UMA habits
 
@@ -917,3 +917,110 @@ arguments; not needed while the inline path stays closed).
 Who sets the ring's bit 25 and wakes the class semaphores; what increments `[0xABCE29C]`; how the chain heads become
 the packet's `+0x50`/`+0x58`; which threads run the 28 pops and the pushes; the read in `0x5121690` and the readers of the
 visibility buffer and shadow classification; readers of descriptors in functions without unwind data.
+
+## 13. Seventh pass: does every CPU write into GPU memory go through the backend?
+
+The question that decides whether the backend can move to discrete card memory: if all CPU writes into memory the
+card reads (constants, dynamic vertices and indices, streamed textures) and all CPU reads of what the card wrote go
+through functions of the backend, those functions can stage and upload, and the emulation of unified memory goes away.
+If engine code outside the backend keeps raw pointers into GPU memory and writes when it likes, it cannot. Static
+answer below (method: section 5, plus a raw `E8`/`E9` scan of all of `.text`, which also finds callers in functions
+without unwind data); the runtime answer is the fault-book run of 13.6.
+
+### 13.1 Where GPU-visible resources come from: five functions
+
+Every call through the device globals (`0x75DEFF8`..`0x75DF048`, `0x8759D00`; all 48 functions that load one) was
+listed by slot. Resources over title memory are made in five functions only, all but one through device `0x428` (a
+resource at a GPU address):
+
+| Function | What | Memory |
+|---|---|---|
+| `0x6DC20` | buffers (one caller, the thunk `0x4EC54F0`) | `0x2474690`, or the caller's (`init + 0x10`) |
+| `0x193DE10` (two sites) | textures | `0x2474690`, or the loaded pages (streamed, in place) |
+| `0x56F7FC0` (new) | a texture's resource made again over the same memory when `[tex + 0x20]` is 0 (initial state 6); from `0x56F7F50`, which also makes the tracker record (`0x48D790`) | the texture's own |
+| `0x1E86440` | the ring's buffer `[0x75DF108]` | the ring's pages |
+| `0x193E1B4` | device `0x3F8` (committed) on the texture path | the runtime's |
+
+Besides these: the timestamp read-back (`0x2481AA0`, device `0xD8`), the pool's heap (`0x1E6C110`, device `0x250`; no
+placed resource is made in it through the device globals), and the title's DLLs (BVH builder, FidelityFX), which hold
+the device themselves and are not covered here.
+
+- **Correction to 6.2:** `0x55AC2B0(buffer)` decides whether a buffer gets a D3D resource at all (texture-like ids
+  `word[+0x12]`, usage `0x100` or bit 9); buffers without one are bound only by their GPU address `[+0x38]` (vertex
+  and index packets, root SRVs).
+- `0x320090(buffer, count, stride, cpu access & 3, usage, gpu bits, ...)` fills `+8`..`+0x14`; the CPU access (byte
+  `+0x10` bits 0-1) is what `0x2474690` turns into the heap choice (`<= 1`: `0x4FC99C0(0, 2)`, else `(0, 0)`; cached
+  against write-combined, G). The ring's buffer is made with usage `0x19F`, CPU access 1.
+
+### 13.2 Per-frame constants and dynamic geometry: the ring, through backend entry points
+
+- **Constants** are copied in by the backend: `0x378C0` (through the thunk `0x4E3D460`, 271 sites) and `0x4C100`
+  take `(L, slot, data, size)`, copy with `0x5F40560` and record the CBV. None of the 271 callers stores through the
+  returned ring pointer (straight-line scan of 60 instructions after each call).
+- **Immediate-mode geometry:** `0x517A290(ctx, count, stride, &first)` (70 functions, 81 sites) takes ring room,
+  points vertex stream 0 at it (`ctx + 0x12698` view, `+0x12530`/`+0x12538`, address in `ctx + 0x126D0`) and **returns
+  the CPU pointer**; the caller writes the vertices itself and ends with `0x2AACF0` (33 sites call it next: drops the
+  ring node `0x517A220`, sets the topology, may close the list under ring pressure). This is engine code writing raw
+  into GPU memory, but into memory the backend handed out for this list only, between two backend calls.
+- The other ring allocators (`0x4D9F3E0`, `0x4E32420`, `0x4D9F400`) are called only inside the backend (`0x4D9F200`
+  copies, `0x188430` chains the list record).
+- **For a ring in upload memory:** the writers are fine (CPU write, card read). Open: the ring's buffer is made with
+  flags `0x20004` (UAV and an Xbox bit; the description constant `0x615C340`), and an upload heap cannot be a UAV.
+  Whether any shader writes into the ring (indirect arguments written by the culling programs, G) decides whether the
+  ring must be split; a runtime check of UAV views and root UAVs whose address falls in the ring answers it.
+
+### 13.3 Dynamic and persistent buffers: a lock and an unlock
+
+- **`0x5121690(lock)`** is the backend's lock (map): the lock record holds `+0x30` the buffer or texture, `+0x38` the
+  subresource; it fills `+0` the CPU pointer, `+0x10` the D3D resource held, `+0x18` the size. A buffer without a
+  resource is locked by turning its GPU address back into the CPU one (`0x9E1DAC0`/`0x9E1DAD0`); with one, through
+  `ID3D12Resource::Map` (resource vtable `0x40`); a texture (kind `0x980` in word `+0x10`) gets its subresource's offset
+  and pitch from `0x5121980` (XG) first; kind `0x1600` uses `[+0x18]` as it is. 24 call sites in 17 functions.
+- **`0x5121550(ring of three, lock)`**, reached through the thunk `0x4DB7900` from **62 functions**: picks one of three
+  buffers by the tick `[0xABCE29C]` (two with the context flag `[tls + 0x12D8] & 6`, one when flagged) and locks it:
+  the triple-buffered dynamic buffers of the engine, and the read-back rings of 12.5 (`0x524DAB0` tail-jumps into the
+  lock).
+- **`0x4E8ABE0(lock)`** is the unlock (Unmap of the resource the record holds; 23 sites, 15 functions).
+- So the engine reaches dynamic buffer memory through backend calls it brackets with lock and unlock, about 80
+  functions in all. A discrete-memory backend can stage there (lock returns host memory, unlock uploads or schedules
+  the copy; for read-backs, lock reads back what the card wrote three ticks before).
+- **Not proven:** that nobody keeps the pointer past the unlock or writes through a buffer's `[+0x18]` without a lock.
+  A static proof would need data flow through every reader of `+0x18`; 13.6 measures it instead.
+
+### 13.4 Textures
+
+- Streamed textures are written by DirectStorage file reads into pool pages before the texture is constructed over
+  them (7.3: `0x325090` -> `0x193DE10` pre-tiled branch): the data is complete when the backend first sees the texture,
+  so creation can upload it.
+- The CPU swizzle `0x16F7100` has one caller, `0x193DE10`: creation only.
+- **Correction to 7.3:** `0x979C40` is not a writer: it fills a layout record (offset `+0x38`, pitch, size, rows) from
+  `XGCreateTextureComputer`; `0x979BC0` wraps it for `0x9799E0`, `0x249CA20`, `0x1E24DD0`, `0x1FE3DE0`, `0x274C8F0`,
+  `0x779DA0`. Whether those write texels at that offset without the lock is open (none calls `0x5121690`; `0x9799E0`
+  takes room through `0x2484B20`, G a staging copy as in `0x4F4210`).
+- Textures are locked through `0x5121690` too (kind `0x980`), with `Map` per subresource.
+
+### 13.5 CPU reads of GPU data
+
+- The read-back rings (12.5) are read through the lock (`0x524DAB0` -> `0x5121690`), three ticks after the write; the
+  timestamps through their committed read-back resource. No other reader was found (7.2, 7.5).
+
+### 13.6 The runtime answer: the fault book's writers
+
+Most title buffers live in the page pool (physical-page views), which the layer guards block by block after a copy
+took them; the first CPU write faults, and diagnostics builds note the instruction (`VICTORY_FAULT_BOOK`,
+`crates/victory-gpu/src/faultbook.rs`). The `Site` record now also keeps the qword at the faulting thread's stack
+pointer, so a write done by the runtime's `memcpy` (the title's `0x5F40560` is an import thunk) is put on the title
+function that called it. `scripts/faultbook.py --exe <title exe> --base <mapped at> [--known <file>]` groups the
+writers by title function from the exe's own `.pdata`; `scripts/rhi-known.txt` names the backend functions above and
+the 153 engine functions that call the lock, the unlock or the immediate-geometry begin. Memory the layer write-watches through the kernel (virtual
+reservations) gives no instruction and is not covered.
+
+What decides the approach: the share of faults whose writer is a lock user (13.3), the ring code (13.2), creation
+(13.1, 13.4) or the backend itself, against writers that are none of these. Not yet run.
+
+### 13.7 Verdict so far
+
+Every category has a backend entry point: creation in five functions, constants by copy, immediate geometry between
+begin and end calls, dynamic buffers and read-backs through lock and unlock, streamed texels before creation. Nothing
+found so far contradicts the approach. Two things can still break it: writers outside these paths (13.6 measures
+them), and shader writes into the ring (13.2).
