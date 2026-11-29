@@ -5,7 +5,7 @@ find engine functions where a hook of the layer could replace a unified-memory (
 does. All addresses are RVAs (relative to the preferred base `0x140000000`). This file holds addresses and
 descriptions only, no code or data of the title.
 
-Status: seven passes (2026-11-28 to 11-29). Sections 6, 7, 8, 11, 12 and 13 hold the second to the seventh, and correct earlier ones where they differ.
+Status: eight passes (2026-11-28 to 11-29). Sections 6, 7, 8, 11, 12, 13 and 14 hold the second to the eighth, and correct earlier ones where they differ.
 
 ## 1. Why: the layer's costs come from UMA habits
 
@@ -1054,9 +1054,48 @@ them), and shader writes into the ring (13.2).
 - Memory the layer write-watches through the kernel (virtual reservations) is not in the books.
 
 Verdict after the run: nothing yet contradicts the approach. Every bulk data writer found goes through a backend path
-(ring, scratch allocator, lock, creation, staging); what is left is under 2 faults a frame, most likely CPU objects. The
-backend's per-frame allocators (the ring and `0x31E30`) must move to upload memory together.
+(ring, the 0x31E30 pools, lock, creation, staging); what is left is under 2 faults a frame, most likely CPU objects. The
+ring and the `0x31E30` pools are both CPU-written; section 14 corrects what `0x31E30` is and finds the ring bound as a UAV.
 
 Layer 2 in the same run, with room for alias groups in the plan (`bb068b832`): TRACKER_FRONT 2,658,430 calls and
 TRACKER_TRACK 4,975,061, **0 mismatches, none outside the plan**; skipped only the pool's slow path (224) and one
 nearly full array. The run stopped before the bright prison-yard cut (frame ~3,200 of ~13,400).
+
+## 14. Eighth pass: what stops the ring moving to upload memory
+
+### 14.1 The second allocator `0x31E30`, corrected
+
+- **Not per frame.** `0x31E30(offset, from_top, element type, count, class)` is a lock-free two-ended bump allocator:
+  per class one qword at `0x77AE340[class]` holds the low cursor (bottom-up, `0x55B0890` aligns) and the high cursor
+  (top-down, `0x55B0C00`), moved with `lock cmpxchg`; the pointer is `[0x77AE310 + class * 8]` + offset; element
+  sizes and alignments from `0x62085C0[type]`; when the cursors meet it takes the spin lock `0x77AE4A8` and stops
+  (`int3`). `0x4E333D0` allocates bottom-up (93 sites), `0x4E319C0` top-down.
+- The pools are set up once, by `0xCC8170`, from the renderer's init `0xCBA630` (with the technique registrations):
+  bases `0x77AE310[]`, cursors `0x77AE340`..`0x77AE368`, sizes `0x77AE2A0[]`, the memory from `0xF83C30` (a lookup by
+  the name hash at `0x77AE4A0`, G a loaded resource). No other writer of the cursors was found: no per-frame reset
+  (G: reset with the level, or the high end freed by the caller). `0x2678250` hands three classes' used ranges to
+  `0x4E4B670` (G: residency or a cache flush).
+- So section 13.8's "per-frame allocator" is wrong: it is a persistent pool the engine fills (instance and skinning
+  matrices were the writers seen), sharing the renderer's init with the ring's shader bindings below.
+
+### 14.2 Shaders can write the ring
+
+- At the renderer's init `0x2478440`, `0x5BDB830` makes two views of the ring's whole buffer object `0x75DF0E8`:
+  `[0x75DF128]`, an SRV (`0x5BDB8C0` -> `0x5BDB950`), and **`[0x75DF130]`, a UAV** (`0x6EB740` -> `0x6EB900` ->
+  `0x16475F0`, device `0x98`). The buffer was made with flags `0x20004` (13.2).
+- **`0x50CC5B0(L, srv slot, uav slot)`** binds both into the graphics list's shader slots (SRVs at `L - 0x12740`, UAVs
+  at `L - 0xEDC0`, dirty bits `1 << (slot & 3)` and `0x10 << (slot & 3)` in `[L - 0x12760]`). It is reached through
+  `0x50CC300` -> `0x50CC390` -> `0x50CC3B0`, with the slots from `0x77AE44C`/`0x77AE44E`, which `0xCC8170` sets.
+  **17 functions call `0x50CC300`:** `0x1D94C0`, `0x204CB0`, `0x471FC0`, `0x79E9B0`, `0x89B410`, `0x9B2B90`,
+  `0x9E2950`, `0xA71B20`, `0xA8BAC0`, `0xB56150`, `0xD75460`, `0x1F8D7E0`, `0x1F8DB70`, `0x1F8DBF0`, `0x25CF830`,
+  `0x25CF9D0`, `0x4C736F0`.
+- The barrier builders `0x36550` and `0x4E3A610` (reached through a vtable) take the ring's buffer object as their
+  resource: the ring changes state, as a resource a shader writes would.
+- Root views do not write it: the only direct writer of the root-view fields (`ctx + 0xDA40`.., found by a scan of
+  every store to `ctx + 0xDA40`..`0xDB40`) is `0x4F80240(ctx, cpu address, size)`, root SRV 0 (read-only), with
+  `0x555E5C0` clearing it. The census saw root UAVs only from the layer's own mesh emulation.
+- **Consequence for 7.6 hook 2 and plan step 2:** the ring cannot simply become an upload heap. Either the shaders
+  bound through `0x50CC300` only read the ring (the UAV is declared but not written, which the layer's shader
+  translation can tell for each pipeline bound with that slot), or the part they write must stay in a default heap
+  and be split from the CPU-written constants and tables. Next: name what those 17 functions draw, and find in
+  their shaders whether the UAV slot is stored to.
