@@ -492,6 +492,12 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
     }
     let size_a = m::node_size_a(nsub as u16);
     let size_b = m::node_size_b(nsub as u16);
+    // What the alias group adds: a transition out of the alias state (`0x1C`) moves every member to `0x11C` through the
+    // front end, which may append a barrier per member and plane and take first-use nodes for it. The first check run
+    // with the place report found all 1,179 calls left unjudged in the opening were such moves that ran past the room
+    // planned for the texture alone (groups of 12 to 47 members).
+    let mut extra_barriers = 0usize;
+    let mut extra_nodes = 0usize;
     // The alias group: the emit moves every member to `0x11C`, so the members' own record fields for this context are
     // read and written too. They are copied now, before the original runs, so that ours sees them as the original did.
     if rd::<u8>(tex + 0x10) & 4 == 0 {
@@ -522,6 +528,8 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
                     return Err(R_FIELDS);
                 }
                 add_record(&mut p, mrec, idx, slot, epoch, mnsub, slotted)?;
+                extra_barriers += 2 * mnsub + 2;
+                extra_nodes += m::node_size_a(mnsub as u16) as usize + m::node_size_b(mnsub as u16) as usize + 16;
             }
         }
     }
@@ -534,7 +542,7 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
         return Err(R_POINTER);
     }
     if addr < pool_end {
-        let want = size_a + size_b + 32;
+        let want = size_a + size_b + 32 + extra_nodes as u64;
         p.add(addr as usize, want.min(pool_end - addr) as usize);
     }
     // the list the emit goes to, by the context's class
@@ -550,7 +558,7 @@ fn plan(ctx: usize, tex: usize) -> Result<Plan, usize> {
     };
     p.add(ctx + m::CTX_FLAGS, 1);
     p.add(list + m::L_GROUP_COUNT, 16);
-    let room = (2 * nsub + 2).min(m::MAX_BARRIERS as usize);
+    let room = (2 * nsub + 2 + extra_barriers).min(m::MAX_BARRIERS as usize);
     let groups = rd::<u32>(list + m::L_GROUP_COUNT) as usize;
     let first_group = groups.max(1) - 1;
     let last_group = (first_group + room + 1).min(m::MAX_GROUPS as usize);
