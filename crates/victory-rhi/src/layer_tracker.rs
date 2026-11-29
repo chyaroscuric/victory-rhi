@@ -263,11 +263,20 @@ const REASON_NAMES: [&str; REASONS] = [
     "context vtable", "another call on the context",
 ];
 /// Skips by function (front end, tracker) and reason.
-static SKIPS: [[AtomicU64; REASONS]; 2] = [const { [const { AtomicU64::new(0) }; REASONS] }; 2];
+static SKIPS: [[AtomicU64; REASONS]; WRAPPED] = [const { [const { AtomicU64::new(0) }; REASONS] }; WRAPPED];
+
+/// The functions the check mode wraps, in the order of the counters and the summary.
+const WRAPPED: usize = 4;
+const WRAPPED_NAMES: [&str; WRAPPED] = ["TRACKER_FRONT", "TRACKER_TRACK", "TRACKER_FIRST_USE", "TRACKER_PUBLISH_B"];
+
+/// The counter index of a wrapped function by its name.
+fn wrapped_index(name: &str) -> usize {
+    WRAPPED_NAMES.iter().position(|n| *n == name).unwrap_or(0)
+}
 
 fn skipped(stats: &Stats, why: usize) {
     stats.skip();
-    let f = usize::from(stats.name == "TRACKER_TRACK");
+    let f = wrapped_index(stats.name);
     SKIPS[f][why].fetch_add(1, Relaxed);
 }
 
@@ -597,7 +606,7 @@ const PLACE_NAMES: [&str; PLACES] = [
     "another texture's record",
     "elsewhere",
 ];
-static PLACE_COUNTS: [[AtomicU64; PLACES]; 2] = [const { [const { AtomicU64::new(0) }; PLACES] }; 2];
+static PLACE_COUNTS: [[AtomicU64; PLACES]; WRAPPED] = [const { [const { AtomicU64::new(0) }; PLACES] }; WRAPPED];
 
 /// The size of a render context (`0x5861B40` makes them).
 const CTX_SIZE: usize = 0x47AC0;
@@ -741,7 +750,7 @@ fn stray_report(
     inputs: impl FnOnce() -> String,
 ) {
     let (kind, what) = place(at, ctx, tex);
-    let f = usize::from(name == "TRACKER_TRACK");
+    let f = wrapped_index(name);
     PLACE_COUNTS[f][kind].fetch_add(1, Relaxed);
     static SHOWN: AtomicU64 = AtomicU64::new(0);
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -764,7 +773,7 @@ fn stray_report(
     );
 }
 
-/// The places ours strayed to, for the summary (`f`: 0 the front end, 1 the tracker).
+/// The places ours strayed to, for the summary (`f`: the index in `WRAPPED_NAMES`).
 #[cfg(feature = "diagnostics")]
 fn stray_line(f: usize) -> String {
     let parts: Vec<String> = (0..PLACES)
@@ -998,6 +1007,83 @@ static TRACK: Shadow = Shadow::new(
     },
 );
 
+// First use and publish B are called directly by title code too (first use: 60 sites in 14 functions, among them the
+// render-target block of `0x32520` and the clears in `0x50A5EB0`; publish B: 9 sites in 7 functions). With `1` those
+// calls run ours unchecked; the check mode wraps them as it wraps the front end and the tracker. Called from inside
+// the wrapped functions they are plain calls (the thread-local flag).
+static FIRST_USE: Shadow = Shadow::new(
+    "TRACKER_FIRST_USE",
+    ShadowSite {
+        site: Site {
+            name: "TRACKER_FIRST_USE",
+            rva: 0x4DB_D700,
+            expected: FIRST_USE_BYTES,
+        },
+        insns: FIRST_USE_INSNS,
+        jump: Jump::Near5,
+    },
+);
+static PUBLISH_B: Shadow = Shadow::new(
+    "TRACKER_PUBLISH_B",
+    ShadowSite {
+        site: Site {
+            name: "TRACKER_PUBLISH_B",
+            rva: 0x4DB_E2F0,
+            expected: PUBLISH_B_BYTES,
+        },
+        insns: PUBLISH_B_INSNS,
+        jump: Jump::Near5,
+    },
+);
+
+extern "win64" fn w_first_use(ctx: usize, flag: u32, tex: usize, range: *const u8, usage: usize) {
+    // SAFETY: the stub is the title's function with this signature.
+    let orig: extern "win64" fn(usize, u32, usize, *const u8, usize) =
+        unsafe { std::mem::transmute(FIRST_USE.original()) };
+    if IN_CHECK.get() {
+        return orig(ctx, flag, tex, range, usage);
+    }
+    let lock = CtxLock::take(ctx);
+    IN_CHECK.set(true);
+    let r = range_at(range);
+    checked(
+        &FIRST_USE.stats,
+        if lock.0.is_some() { plan(ctx, tex) } else { Err(R_BUSY) },
+        || orig(ctx, flag, tex, range, usage),
+        |ov| {
+            m::first_use(ov, ctx, flag as u8, tex, r, usage as u16);
+        },
+        || {
+            format!(
+                "ctx {ctx:#x} flag {flag} tex {tex:#x} range {r:x?} usage {:#x}",
+                usage as u16
+            )
+        },
+        (ctx, tex),
+    );
+    IN_CHECK.set(false);
+}
+
+extern "win64" fn w_publish_b(ctx: usize, tex: usize, range: *const u8, usage: u32) {
+    // SAFETY: the stub is the title's function with this signature.
+    let orig: extern "win64" fn(usize, usize, *const u8, u32) = unsafe { std::mem::transmute(PUBLISH_B.original()) };
+    if IN_CHECK.get() {
+        return orig(ctx, tex, range, usage);
+    }
+    let lock = CtxLock::take(ctx);
+    IN_CHECK.set(true);
+    let r = range_at(range);
+    checked(
+        &PUBLISH_B.stats,
+        if lock.0.is_some() { plan(ctx, tex) } else { Err(R_BUSY) },
+        || orig(ctx, tex, range, usage),
+        |ov| m::publish_b(ov, ctx, tex, r, usage),
+        || format!("ctx {ctx:#x} tex {tex:#x} range {r:x?} usage {usage:#x}"),
+        (ctx, tex),
+    );
+    IN_CHECK.set(false);
+}
+
 extern "win64" fn w_front(ctx: usize, flag: u32, tex: usize, range: *const u8, usage: usize) {
     // SAFETY: the stub is the title's function with this signature.
     let orig: extern "win64" fn(usize, u32, usize, *const u8, usize) =
@@ -1163,11 +1249,13 @@ fn replaces() -> Vec<Replace> {
     ]
 }
 
-/// The two functions the check mode wraps.
-fn wraps() -> [(&'static Shadow, usize); 2] {
+/// The functions the check mode wraps (the order of `WRAPPED_NAMES`).
+fn wraps() -> [(&'static Shadow, usize); WRAPPED] {
     [
         (&FRONT, w_front as *const () as usize),
         (&TRACK, w_track as *const () as usize),
+        (&FIRST_USE, w_first_use as *const () as usize),
+        (&PUBLISH_B, w_publish_b as *const () as usize),
     ]
 }
 
@@ -1279,7 +1367,7 @@ pub(super) fn install(base: usize, size: usize) {
         );
     } else {
         eprintln!(
-            "VIctory: VICTORY_LAYER_TRACKER=check: {} functions wrapped (the front end and the tracker entry): the title's runs, ours runs on a scratch copy of what the call may write, and the two are compared",
+            "VIctory: VICTORY_LAYER_TRACKER=check: {} functions wrapped (the front end, the tracker entry, first use and publish B, each also called directly by title code): the title's runs, ours runs on a scratch copy of what the call may write, and the two are compared",
             wraps().len()
         );
     }
@@ -1302,15 +1390,16 @@ pub(super) fn summary() -> Option<String> {
             get(S_POOL_SLOW),
             get(S_VIRTUAL)
         )),
-        2 => Some(format!(
-            "layer 2 tracker (check): {} [skipped: {}; ours outside the plan at: {}]; {} [skipped: {}; ours outside the plan at: {}]",
-            FRONT.stats.line(),
-            skip_line(0),
-            stray_line(0),
-            TRACK.stats.line(),
-            skip_line(1),
-            stray_line(1)
-        )),
+        2 => {
+            let parts: Vec<String> = wraps()
+                .iter()
+                .enumerate()
+                .map(|(i, (s, _))| {
+                    format!("{} [skipped: {}; ours outside the plan at: {}]", s.stats.line(), skip_line(i), stray_line(i))
+                })
+                .collect();
+            Some(format!("layer 2 tracker (check): {}", parts.join("; ")))
+        }
         _ => None,
     }
 }

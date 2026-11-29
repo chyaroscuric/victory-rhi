@@ -329,3 +329,12 @@ see fewer calls.
   planned regions named the same way (`VICTORY_L2_STRAY_LOG=<n>`); the summary adds `ours outside the plan at:` with a
   count per kind for each function. The next run of `check` says which regions the plan lacks; once they are added
   those calls are compared like the others.
+- **Run with the alias room (2026-11-29, RX 7800 XT, opening to frame ~3,200, layer 1 on):** TRACKER_FRONT 2,658,430
+  calls and TRACKER_TRACK 4,975,061, 0 mismatches, none outside the plan (all 1,179 unjudged calls of the run before
+  were alias-group transitions that ran past the room planned for one texture; the plan now has room per member).
+  So the flash is not in calls of the two wrapped entries. **Next suspects: the replaced functions title code calls
+  directly**, which `1` runs as ours and `check` did not wrap: first use `0x4DBD700` (60 sites in 14 functions,
+  among them the render-target block of `0x32520` and the clears in `0x50A5EB0`), publish B `0x4DBE2F0` (9 sites in
+  7 functions), and single sites: the tracker core from `0x506D4F0`, the graphics emit from `0x2490110`, the compute
+  emit from `0xFE4E50`, the layout from `0x1F75BA0`. `check` now wraps first use and publish B too (four functions,
+  a summary part each); a run of `check` through the bright cut judges them.
