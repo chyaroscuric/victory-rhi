@@ -89,6 +89,8 @@ mod sampler;
 pub mod shader_cache;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub mod summary;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub mod uavwatch;
 #[cfg(windows)]
 mod memory;
 #[cfg(windows)]

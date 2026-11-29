@@ -164,10 +164,41 @@ pub fn install(base: usize, size: usize, site: &Site, target: usize, kind: Kind)
     result
 }
 
+/// The image's base, for the diagnostics that read the title's globals later.
+#[cfg(feature = "diagnostics")]
+static IMAGE_BASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The global holding the handle of the UAV view over the whole constant ring (`docs/rhi-map.md` 14.2: made by
+/// `0x5BDB830` at the renderer's init, bound to shaders as the read-write global `0x95557B50`).
+#[cfg(feature = "diagnostics")]
+const RING_UAV_HANDLE: usize = 0x75D_F130;
+
+/// `VICTORY_WATCH_RING_UAV=1`: the handle of the ring's UAV view, for `victory_gpu::uavwatch` (0 until the renderer's
+/// init made it).
+#[cfg(feature = "diagnostics")]
+fn ring_uav_handle() -> usize {
+    let base = IMAGE_BASE.load(std::sync::atomic::Ordering::Relaxed);
+    if base == 0 {
+        return 0;
+    }
+    // SAFETY: a global of the mapped image (8 bytes, aligned), written once by the title's init.
+    unsafe { std::ptr::read_volatile((base + RING_UAV_HANDLE) as *const usize) }
+}
+
 /// Installs every hook whose switch is on. Called once, before the title runs.
 pub fn install_hooks(base: usize, size: usize) {
     #[cfg(feature = "diagnostics")]
     victory_gpu::census::init(base, size);
+    #[cfg(feature = "diagnostics")]
+    {
+        IMAGE_BASE.store(base, std::sync::atomic::Ordering::Relaxed);
+        if std::env::var("VICTORY_WATCH_RING_UAV").is_ok_and(|v| v.trim() == "1") {
+            victory_gpu::uavwatch::watch(ring_uav_handle);
+            eprintln!(
+                "VIctory: VICTORY_WATCH_RING_UAV=1: draws and dispatches binding the constant ring's UAV view are counted by whether their shaders store"
+            );
+        }
+    }
     #[cfg(feature = "diagnostics")]
     victory_gpu::summary::register(log_summary);
     layer_descriptors::install(base, size);
@@ -200,6 +231,9 @@ fn log_summary() {
         tracing::info!("{line}");
     }
     if let Some(line) = layer_tracker::summary() {
+        tracing::info!("{line}");
+    }
+    if let Some(line) = victory_gpu::uavwatch::line() {
         tracing::info!("{line}");
     }
     if let Some(line) = batch::summary() {

@@ -1991,6 +1991,10 @@ impl State {
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            #[cfg(feature = "diagnostics")]
+            if crate::uavwatch::on() {
+                self.watch_uavs(&t.tables, compute, t.stores, &p.name);
+            }
             let made = self.tables(list, &t.tables, compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
@@ -4649,6 +4653,32 @@ impl State {
         } else if self.targets.iter().filter(|&&t| t != 0).count() >= 4 {
             let r = self.scissors.first().map_or([0; 4], |r| [r.left, r.top, r.right, r.bottom]);
             *census.1.entry(r).or_insert(0) += 1;
+        }
+    }
+
+    /// Diagnostics (`crate::uavwatch`): the table entries this stage uses as UAVs, compared with the watched view's
+    /// record.
+    #[cfg(feature = "diagnostics")]
+    fn watch_uavs(&self, plan: &TablePlan, compute: bool, stores: bool, name: &str) {
+        let Some(record) = crate::uavwatch::record() else {
+            return;
+        };
+        for group in plan.groups.iter().filter(|g| g.has_uav) {
+            let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(group.slot)) else {
+                continue;
+            };
+            for u in group.entries.iter().filter(|u| u.kind == ResourceType::Uav) {
+                let handle = table + u64::from(u.table_offset_dwords) * 4;
+                if self.heap_of(handle).is_none() {
+                    continue;
+                }
+                crate::uavwatch::looked();
+                // SAFETY: a descriptor slot in a title heap (checked above).
+                let words = unsafe { (handle as *const [u32; 4]).read_unaligned() };
+                if words == record {
+                    crate::uavwatch::hit(compute, stores, name);
+                }
+            }
         }
     }
 

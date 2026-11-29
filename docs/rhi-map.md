@@ -1121,3 +1121,14 @@ nearly full array. The run stopped before the bright prison-yard cut (frame ~3,2
   offline, over the effects' bytecode, find the declaration of the global with hash `0x95557B50` and its stores.
   Either answers whether the ring must be split into a card-memory part (shader-written: indirect arguments, G) and
   an upload part (constants and descriptor tables, CPU-written).
+
+### 14.4 The check that decides it: `VICTORY_WATCH_RING_UAV=1` (diagnostics builds)
+
+At every bind of a draw or dispatch, the table entries each stage uses as UAVs (the translation's used resources of
+kind UAV) are compared with the record of the ring's UAV view (the first 16 bytes at the handle in `[0x75DF130]`;
+per-draw tables are byte copies of it). A hit is counted by graphics or compute and by whether that stage's
+translation stores to UAVs at all, and the pipeline is named. The summary line `watched UAV, since the start: ...`
+gives the counts and the pipelines whose storing stages bind it. No storing stage ever binding it: the ring is
+only read through its UAV and can be an upload heap whole. Storing stages binding it: those pipelines (a short list)
+are the ones whose shaders to read for a store to that register; the translation does not say which UAV a store
+goes to. Code: `victory_gpu::uavwatch` (generic), the handle in `victory-rhi` `lib.rs`.
