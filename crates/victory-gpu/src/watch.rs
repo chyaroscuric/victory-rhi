@@ -3114,7 +3114,8 @@ pub(crate) fn install() {
                 #[cfg(feature = "diagnostics")]
                 {
                     crate::copystat::add(crate::copystat::C::GuardFaults, 1);
-                    crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    // SAFETY: the context the system passes, read only.
+                    crate::faultbook::site(r.ExceptionAddress as usize, block, unsafe { &*context });
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }
@@ -3164,7 +3165,8 @@ pub(crate) fn install() {
                     FAULTS[1].fetch_add(ns as u64, std::sync::atomic::Ordering::Relaxed);
                     FAULTS[2].fetch_add(held, std::sync::atomic::Ordering::Relaxed);
                     crate::faultbook::note(crate::faultbook::What::Fault, block, opened << 32 | ns, held);
-                    crate::faultbook::note(crate::faultbook::What::Site, r.ExceptionAddress as usize, block, 0);
+                    // SAFETY: the context the system passes, read only.
+                    crate::faultbook::site(r.ExceptionAddress as usize, block, unsafe { &*context });
                 }
                 return EXCEPTION_CONTINUE_EXECUTION;
             }

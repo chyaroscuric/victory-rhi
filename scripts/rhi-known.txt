@@ -1,0 +1,185 @@
+# Title functions for scripts/faultbook.py --known (retail build b99f876b; docs/rhi-map.md section 13).
+# Addresses and labels only. Generated from the seventh pass: backend functions, then the engine functions that
+# call the lock or the immediate-geometry begin (their writes go through those backend calls).
+0x378c0 backend: constants copy
+0x4c100 backend: constants copy (compute)
+0x5c280 backend: ring block hand-out
+0x6dc20 backend: buffer creation
+0x188430 backend: list made lazily
+0x2aacf0 backend: immediate geometry end
+0x4f4210 backend: texture copy staging
+0x16f7100 backend: CPU swizzle at creation
+0x193de10 backend: texture creation
+0x1adc2c0 backend: read-back ring
+0x1e86440 backend: ring and descriptor memory
+0x2474a90 backend: compute list made lazily
+0x2478440 backend: renderer init
+0x2484aa0 backend: ring table
+0x248ca60 backend: ring table (compute)
+0x4d9efc0 backend: ring table fill
+0x4d9f200 backend: ring copy and view
+0x4d9f510 backend: ring copy and CBV
+0x4e8abe0 backend: unlock
+0x4e9b480 backend: ring block hand-out
+0x4eec8d0 backend: ring table fill (compute)
+0x4eecb40 backend: ring copy and view (compute)
+0x4eeccb0 backend: ring copy and CBV (compute)
+0x5121550 backend: lock of a ring of three
+0x5121690 backend: lock
+0x517a290 backend: immediate geometry begin
+0x524dab0 backend: read-back ring read
+0x53f1950 backend: read-back ring write
+0x56f7fc0 backend: texture resource made again
+0x51aab0 lock user
+0x7063a0 lock user
+0xa05ce0 lock user
+0xb96f50 lock user
+0x13363b0 lock user
+0x13a0840 lock user
+0x329a300 lock user
+0x329a8b0 lock user
+0x33a6160 lock user
+0x3a01190 lock user
+0x3a07f30 lock user
+0x43a4ba0 lock user
+0x442f760 lock user
+0x53e6370 lock user
+0x75480 lock user (ring of three)
+0x1cc820 lock user (ring of three)
+0x1cc900 lock user (ring of three)
+0x1f4770 lock user (ring of three)
+0x1f48c0 lock user (ring of three)
+0x1f50b0 lock user (ring of three)
+0x204980 lock user (ring of three)
+0x25fd70 lock user (ring of three)
+0x445c00 lock user (ring of three)
+0x44bad0 lock user (ring of three)
+0x639030 lock user (ring of three)
+0x7f9310 lock user (ring of three)
+0x937500 lock user (ring of three)
+0x9786e0 lock user (ring of three)
+0x9f47d0 lock user (ring of three)
+0xa8c1e0 lock user (ring of three)
+0xa8c260 lock user (ring of three)
+0xb5c7b0 lock user (ring of three)
+0xb87ce0 lock user (ring of three)
+0xbdacc0 lock user (ring of three)
+0xc169f0 lock user (ring of three)
+0xc44c70 lock user (ring of three)
+0xd44070 lock user (ring of three)
+0xe60410 lock user (ring of three)
+0xee5350 lock user (ring of three)
+0xff0120 lock user (ring of three)
+0xff94d0 lock user (ring of three)
+0xff9680 lock user (ring of three)
+0xffd5a0 lock user (ring of three)
+0xfffbb0 lock user (ring of three)
+0x14527c0 lock user (ring of three)
+0x16c8260 lock user (ring of three)
+0x16ef290 lock user (ring of three)
+0x173d3c0 lock user (ring of three)
+0x1f90f20 lock user (ring of three)
+0x1f91540 lock user (ring of three)
+0x1fb64c0 lock user (ring of three)
+0x206cc40 lock user (ring of three)
+0x206d420 lock user (ring of three)
+0x20a2580 lock user (ring of three)
+0x2265d40 lock user (ring of three)
+0x27b0410 lock user (ring of three)
+0x291ef10 lock user (ring of three)
+0x2a75d80 lock user (ring of three)
+0x2bc4b30 lock user (ring of three)
+0x2bd24f0 lock user (ring of three)
+0x3259290 lock user (ring of three)
+0x3284420 lock user (ring of three)
+0x335e550 lock user (ring of three)
+0x336d9f0 lock user (ring of three)
+0x3376700 lock user (ring of three)
+0x337c610 lock user (ring of three)
+0x338d020 lock user (ring of three)
+0x39d9bb0 lock user (ring of three)
+0x4e310f0 lock user (ring of three)
+0x501ea20 lock user (ring of three)
+0x50b9340 lock user (ring of three)
+0x5280e20 lock user (ring of three)
+0x545bfa0 lock user (ring of three)
+0x54b6c40 lock user (ring of three)
+0x54c3a70 lock user (ring of three)
+0x550c7c0 lock user (ring of three)
+0x704950 unlock user
+0x930870 unlock user
+0xb97080 unlock user
+0xc1e910 unlock user
+0x15db7f0 unlock user
+0x20a8f20 unlock user
+0x5f0b800 unlock user
+0x124760 immediate geometry user
+0x125ba0 immediate geometry user
+0xdcb230 immediate geometry user
+0xfbc780 immediate geometry user
+0x104eb90 immediate geometry user
+0x1064960 immediate geometry user
+0x11a2950 immediate geometry user
+0x12a4a40 immediate geometry user
+0x1353d50 immediate geometry user
+0x13a1160 immediate geometry user
+0x13b3b10 immediate geometry user
+0x1413400 immediate geometry user
+0x14136b0 immediate geometry user
+0x146c320 immediate geometry user
+0x15d6110 immediate geometry user
+0x17bd7f0 immediate geometry user
+0x20331e0 immediate geometry user
+0x2257350 immediate geometry user
+0x2257e80 immediate geometry user
+0x23068d0 immediate geometry user
+0x2340470 immediate geometry user
+0x2346000 immediate geometry user
+0x2349d80 immediate geometry user
+0x2493fc0 immediate geometry user
+0x25d7330 immediate geometry user
+0x25e5a80 immediate geometry user
+0x25f1140 immediate geometry user
+0x25f1860 immediate geometry user
+0x25f4850 immediate geometry user
+0x2618030 immediate geometry user
+0x2618720 immediate geometry user
+0x26247f0 immediate geometry user
+0x26256f0 immediate geometry user
+0x28c0520 immediate geometry user
+0x28ed280 immediate geometry user
+0x28f6960 immediate geometry user
+0x290d2e0 immediate geometry user
+0x29e3220 immediate geometry user
+0x2a63c00 immediate geometry user
+0x2a642d0 immediate geometry user
+0x2a67310 immediate geometry user
+0x2a68610 immediate geometry user
+0x2a68940 immediate geometry user
+0x2a6a290 immediate geometry user
+0x2a6ae70 immediate geometry user
+0x2a6dba0 immediate geometry user
+0x328c650 immediate geometry user
+0x3290af0 immediate geometry user
+0x3290f50 immediate geometry user
+0x3295650 immediate geometry user
+0x3295970 immediate geometry user
+0x32a2350 immediate geometry user
+0x32b4b70 immediate geometry user
+0x32bc710 immediate geometry user
+0x32bcf10 immediate geometry user
+0x3368240 immediate geometry user
+0x33a6a50 immediate geometry user
+0x3598b90 immediate geometry user
+0x35bac80 immediate geometry user
+0x35be430 immediate geometry user
+0x37528d0 immediate geometry user
+0x39fa4a0 immediate geometry user
+0x39fdfe0 immediate geometry user
+0x39ffd40 immediate geometry user
+0x3a08b00 immediate geometry user
+0x3a18170 immediate geometry user
+0x3a1b860 immediate geometry user
+0x43a4310 immediate geometry user
+0x5178b90 immediate geometry user
+0x517a520 immediate geometry user

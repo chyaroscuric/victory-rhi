@@ -32,7 +32,9 @@ pub(crate) enum What {
     Alias = 6,
     /// A fault on block `a` that someone else had opened; b: nanoseconds.
     Open = 7,
-    /// The instruction at `a` made the fault before (block `b`).
+    /// The instruction at `a` made the fault before (block `b`); c: the qword at the faulting thread's stack
+    /// pointer, which is the caller's return address when the fault is in a leaf copy routine (the title's
+    /// `memcpy` is an import that lands outside the image), a guess otherwise.
     Site = 9,
     /// A store (the instruction at `a`) was done beside the guard of block
     /// `b`.
@@ -77,6 +79,17 @@ pub(crate) fn note(what: What, a: usize, b: usize, c: u64) {
     let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
     let record = Record { at: ticks(), a: a as u64, b: b as u64, c, thread, what: what as u32 };
     BOOK.lock().unwrap_or_else(|e| e.into_inner()).push(record);
+}
+
+/// The instruction at `rip` made a write fault on block `block` (a [`What::Site`] record, with the qword at the
+/// stack pointer for the caller of a leaf copy).
+pub(crate) fn site(rip: usize, block: usize, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) {
+    if !on() {
+        return;
+    }
+    // SAFETY: the faulting thread's own stack pointer: its stack is committed where it points.
+    let top = unsafe { std::ptr::read_volatile(context.Rsp as *const u64) };
+    note(What::Site, rip, block, top);
 }
 
 /// A frame ended.
