@@ -1024,3 +1024,35 @@ Every category has a backend entry point: creation in five functions, constants 
 begin and end calls, dynamic buffers and read-backs through lock and unlock, streamed texels before creation. Nothing
 found so far contradicts the approach. Two things can still break it: writers outside these paths (13.6 measures
 them), and shader writes into the ring (13.2).
+
+### 13.8 First fault-book run (2026-11-29, RX 7800 XT, opening, books at 40/80/120 s)
+
+`VICTORY_FAULT_BOOK_AT=40,80,120 VICTORY_SMALL_MACHINE=1 VICTORY_LAYER_DESCRIPTORS=1 VICTORY_LAYER_TRACKER=check`;
+19,852 write faults on guarded blocks over 120 frames, 181 title functions.
+
+- **84 % are bookkeeping of CPU objects that share 64 KiB blocks with GPU data**, not GPU data: vtable-pointer
+  stores at the start of destructors (30 %: `0x4DA6330` 361 callers, `0x4FAF6C0` near the buffer destructor,
+  `0x8B7C30`, `0x787F40`), atomics on reference counts and flags (23 %: `lock inc/dec [x + 0x10]`, `[x + 0x3A]`,
+  `[x + 0x3C]`, `lock or [x + 0x60]`) and single scalar stores (32 %: free-list links, flags). The game keeps its
+  objects in the same pools as buffer data; a backend that holds GPU data in card memory leaves these alone (they
+  never reach the card), but the guards of whole blocks pay for them today.
+- **16 % are data writes** (copies through the runtime's `memcpy`, vector stores). Of those, 67 % are in backend
+  paths: the ring copies (`0x4D9F200`, `0x378C0`, `0x4C100`), the ring table fill (`0x4D9EFC0`, unwind entry
+  `0x4D9EFD0`), the texture copy staging `0x4F4210`, lock users, and a **second per-frame allocator found here**:
+  `0x31E30(class, ..., count, size)` (reached through `0x4E333D0`, 93 call sites), a bump allocator over per-class
+  pools (tables `0x77AE1D0`..`0x77AE4C8`) next to the graphics-state code; engine code fills what it returns
+  (instance and skinning matrices: `0x792D0` copies `count x 64` bytes, `0x4E333F0` writes 3x4 matrices). It is the
+  same pattern as the ring: memory the backend hands out for this frame.
+- **Not placed yet** (33 % of the data writes, about 8 faults a frame): `0x4E333F0` (from `0x4E332B0`, probably a
+  scratch user through its caller), `0x4F3F7B0`, `0x4F966A0`, `0x534DBA0`, `0x55DBD73`, `0x4F48740`, `0xA5DB50`,
+  `0x4E51A90` (calls the ring allocator). None calls the lock, ring, creation or scratch entry points directly or
+  through its direct callers.
+- Memory the layer write-watches through the kernel (virtual reservations) is not in the books.
+
+Verdict after the run: nothing yet contradicts the approach. No engine writer of bulk data outside a backend path has
+been found; what remains is a handful of functions writing about 8 blocks a frame, to be placed one by one. The
+backend's per-frame allocators (the ring and `0x31E30`) must move to upload memory together.
+
+Layer 2 in the same run, with room for alias groups in the plan (`bb068b832`): TRACKER_FRONT 2,658,430 calls and
+TRACKER_TRACK 4,975,061, **0 mismatches, none outside the plan**; skipped only the pool's slow path (224) and one
+nearly full array. The run stopped before the bright prison-yard cut (frame ~3,200 of ~13,400).
